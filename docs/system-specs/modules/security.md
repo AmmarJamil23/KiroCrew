@@ -1839,7 +1839,38 @@ Two mechanisms make "the split changed nothing for a caller" a tested claim rath
     or tar (the top frame, or a payload frame that names a git/tar word or an
     expansion); otherwise each such frame keeps the lowered reading, so an ordinary
     line of that shape (`echo "a;b"; npm start; cat <<EOF` with an `eof` body line)
-    is allowed. When the two walks still disagree (after the second walk above),
+    is allowed. An `||` list pipes nothing, but the walk reads each quoted word
+    beside one as text piped into a shell, and a word that holds a same-line value
+    is such a frame in one reading and not in the other (`true || exit 1; S="";
+    for n in 0 1; do S="$S …"; done; bash r.sh $S`). So when every `|` of the
+    command as submitted is half of an `||` list the shared reader reads as an
+    operator (`_pipes_only_as_or_lists`), the floor walks both readings again
+    with `_shell_payload_walk(..., or_lists=True)`, which takes no piped-script
+    payload from a frame whose every `|` is such a half. When those two walks
+    have the same frame count and each payload frame lowers to its partner, the
+    frames only the first walks found are text no shell is handed. Unless the
+    command as submitted names this host or a transport override other than as
+    a bare decimal number (`_names_self_beyond_numbers`: the self-dial signal's
+    kinds 1 and 2, read on the command and on each of its words, with a word or
+    `=` value of digits alone left out, since `exit 1` and `for n in 0 1` hold
+    one), the backstop then counts a frame with no partner only when it is one
+    of those and names git or tar (`_frame_cannot_run_git_tar(...,
+    expansions=False)`: an expansion is read as text), or when it is another
+    frame that could run git or tar; it counts the top frame only when the line
+    as submitted, or a frame of its written-case walk that only the misread did
+    not make, could run git, tar or an ssh-family program other than a git command
+    that opens no transport and sets nothing of its own (`_runs_git_tar_unseen`,
+    read with no value filled in: a command that takes a redirection or
+    here-document or runs a program held in an expansion, a `$'...'` word or a
+    brace not opened by `$`, tar
+    or an ssh-family name anywhere, a git command with an expansion, a `-c`
+    config, an assignment or option with `=` before it, or a verb `_git_may_dial`
+    says can open a transport, or a word holding `git` that is not the program
+    of such a git command), or when those
+    texts are longer than the replay work budget. The top frame is then read in
+    its written case, and every frame of the first lowered walk is still read under the replay
+    work budget below. A line that names this host otherwise keeps the backstop
+    as it is. Other floors keep the first walk. When the two walks still disagree (after the second walk above),
     before it refuses, the floor asks
     `argv_floor_git_tar_local_forms._is_known_local_line` about the whole
     typed line, and does not refuse for the disagreement when EVERY command of it is
@@ -1965,9 +1996,9 @@ Two mechanisms make "the split changed nothing for a caller" a tested claim rath
     pager command, the cut of the environment a re-entered command is given, and the
     `GIT_CONFIG_PARAMETERS` entries git hands a child.
   - `argv_floor_git_tar.py` — the git/tar self-target floor (`_is_git_tar_to_self`),
-    which reads the tar and git grammars, the carried-command reads, the ssh floor's
-    front end and the host verdicts below it, and imports back the carried-command
-    names it reads.
+    which reads the tar and git grammars, the carried-command reads, the program-word
+    reads, the ssh floor's front end and the host verdicts below it, and imports back
+    the carried-command and program-word names it reads.
   - `argv_floor_git_tar_local_forms.py` — `_is_known_local_line`, the whole-line
     recognition of a few fixed local file-operation forms that the git/tar floor asks
     before it refuses a typed line whose written and lowered readings disagree. It
@@ -1976,6 +2007,11 @@ Two mechanisms make "the split changed nothing for a caller" a tested claim rath
     shared token unmasking and word cap, re-exported by `argv_floor_git_tar.py`; the git
     grammar reads the same unmasking. It loads before both readers in the argv-floor
     mirror so patches reach every module without an import cycle.
+  - `argv_floor_git_tar_programs.py` — the program words the git/tar floor reads as git
+    or tar (`_git_tar_verbs`, `_FRAME_VERB_WORD_RE`), and `_runs_git_tar_unseen`, the
+    floor's read of whether a line could run git, tar or an ssh-family program other
+    than a git command that opens no transport. It loads after the git grammar and
+    before the floor in the argv-floor mirror.
   - `argv_floor_git.py` — protected or ambiguous git-publish detection.
   Governance-home path writes are intentionally outside this module and are
   enforced by the OS sandbox. Structure is the point: the product name in a path,
