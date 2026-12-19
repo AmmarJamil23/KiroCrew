@@ -799,6 +799,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ onToggleWatch, watchPanelV
       }, 50)
       wasNearBottomRef.current = true
       const result = await api?.editResend?.(text, editTsStr)
+      if (result?.refused) {
+        // The gateway refused the edit itself (a chat whose history was
+        // rotated): a plain send would run a turn the user did not ask for.
+        // Nothing was sent, so the draft goes back and the reason shows.
+        setIsWaiting(false)
+        setTurnActive(false)
+        setInput((prev) => (prev ? prev : text))
+        setSendError(i18nT('pages.chatPage.send_failed_with_error', { error: result.message || '' }))
+        return
+      }
       if (!result?.ok) {
         // Fallback: send as a normal message. `sendMessage` echoes the turn
         // itself (and retracts that echo on a definite refusal), so nothing is
