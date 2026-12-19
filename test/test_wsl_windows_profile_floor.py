@@ -1,4 +1,4 @@
-"""On a WSL host the Windows profiles under ``/mnt/c/Users`` get the read+write floor.
+"""On a WSL host the Windows profiles in each drive's users folder get the read+write floor.
 
 WSL mounts the Windows drive through DrvFs with the Windows user's access, so the
 Windows profile's credential stores, and a native install's data home, are files a
@@ -6,8 +6,8 @@ Linux process can open. The agent's file-tool gates refuse the read+write floor'
 entries, and the publish artifacts beside the data-home leaves, under each such profile
 as under ``$HOME``; a write-only row and every other file there are unchanged, and so is
 the credential mask an enforced harness gets.
-The users folder is a temporary tree here and WSL is reported by patching
-``sandbox_probe.is_wsl``, the one probe the anchor asks.
+The users folders and the mount table that names the drives are temporary files here,
+and WSL is reported by patching ``sandbox_probe.is_wsl``, the one probe the anchor asks.
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ def _wsl_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, wsl: bool =
     monkeypatch.setattr(sandbox_probe, "is_wsl", lambda: wsl)
     # Through the facade, which reaches the owner that holds the name.
     monkeypatch.setattr(security_paths, "_WSL_WINDOWS_USERS", str(users), raising=False)
+    # The host's own table is never read; a test that needs drives writes this file.
+    monkeypatch.setattr(security_paths, "_MOUNTINFO", str(tmp_path / "mountinfo"), raising=False)
     security._home_targets_cache.clear()
     return profile
 
@@ -69,6 +71,48 @@ def test_the_floor_refuses_a_windows_profile_credential_or_data_home_leaf(
     assert security.sensitive_path_refusal(project) is None
     assert security.is_sensitive_write_path(project) is False
     assert security.is_sensitive_write_path(str(profile / ".kiro/crew/config.json")) is False
+
+
+@pytest.mark.parametrize(
+    ("mount", "fstype", "source", "options"),
+    [
+        # WSL 2 with ``[automount] root = /``: the system drive is mounted at ``/c``.
+        (
+            "c",
+            "9p",
+            "C:\\134",
+            "rw,dirsync,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/,mmap,"
+            "access=client,msize=65536,trans=fd,rfd=5,wfd=5",
+        ),
+        # WSL 1 with a second drive, under an automount root whose name has a space.
+        ("win drives/d", "drvfs", "D:", "rw,uid=1000,gid=1000,case=off"),
+    ],
+)
+def test_a_drive_mounted_away_from_mnt_c_is_found_in_the_mount_table(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mount: str,
+    fstype: str,
+    source: str,
+    options: str,
+) -> None:
+    _wsl_profile(monkeypatch, tmp_path)
+    drive = tmp_path / mount
+    # DrvFs from a subfolder rather than a drive root: no Windows users folder.
+    share = tmp_path / "proj"
+    for root in (drive, share):
+        (root / "Users" / "dev" / "Projects").mkdir(parents=True)
+    point = str(drive).replace(" ", "\\040")
+    (tmp_path / "mountinfo").write_text(
+        f"73 62 0:43 / {point} rw,noatime - {fstype} {source} {options}\n"
+        f"74 62 0:44 / {share} rw,noatime - 9p C:\\134proj rw,aname=drvfs;path=C:\\proj\n",
+        encoding="utf-8",
+    )
+    leaf = str(drive / "Users" / "dev" / ".aws" / "credentials")
+    assert security.sensitive_path_refusal(leaf) is not None
+    assert security.is_sensitive_write_path(leaf) is True
+    assert security.sensitive_path_refusal(str(drive / "Users/dev/Projects/x.txt")) is None
+    assert security.sensitive_path_refusal(str(share / "Users/dev/.aws/credentials")) is None
 
 
 def test_a_publish_artifact_beside_a_windows_profile_data_home_leaf_is_refused(
@@ -199,12 +243,31 @@ def test_a_wedged_profile_listing_holds_one_thread_and_later_checks_refuse_at_on
         gate.set()
         if caller.ident is not None:
             caller.join(FALLBACK_TIMEOUT_SECS)
-    pending = security_paths._wsl_listing[0]
-    assert pending is not None
-    pending[1].result(FALLBACK_TIMEOUT_SECS)
+    pending = security_paths._wsl_listing[str(tmp_path / "Users")]
+    pending[0].result(FALLBACK_TIMEOUT_SECS)
     assert later and later[0] and security.is_unverifiable_path_refusal(later[0])
     assert len(calls) == 1, "the wedged listing is not started again"
     # Once it has returned, the next build lists the folder afresh and decides normally.
     security._home_targets_cache.clear()
     assert security.sensitive_path_refusal(path) is None
     assert len(calls) > 1
+
+
+def test_a_drive_that_leaves_the_mount_table_lets_go_of_its_finished_listing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _wsl_profile(monkeypatch, tmp_path)
+    drive = tmp_path / "d"
+    (drive / "Users" / "dev").mkdir(parents=True)
+    users = str(drive / "Users")
+    mountinfo = tmp_path / "mountinfo"
+    point = str(drive).replace(" ", "\\040")
+    mountinfo.write_text(f"73 62 0:43 / {point} rw - drvfs D: rw,uid=1000\n", encoding="utf-8")
+    leaf = str(drive / "Users" / "dev" / ".aws" / "credentials")
+    assert security.sensitive_path_refusal(leaf) is not None
+    assert users in security_paths._wsl_listing
+    # A job's cleanup unmounts the drive: the next build lists it no more and lets it go.
+    mountinfo.write_text("", encoding="utf-8")
+    security._home_targets_cache.clear()
+    assert security.sensitive_path_refusal(leaf) is None
+    assert users not in security_paths._wsl_listing
