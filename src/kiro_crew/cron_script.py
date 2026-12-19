@@ -68,6 +68,7 @@ from kiro_crew.cron_script_procs import (
     _kill_proc_group,
     _log_run_timings,
     _once_more_after_a_config_save,
+    _output_of_an_exited_child,
     _run_sandboxed_once_more_after_a_config_save,
     _spawn_cancelled,
     _unregister_proc,
@@ -706,22 +707,25 @@ def run_script_sandboxed(
                     input=(stdin_payload + "\n") if stdin_payload is not None else None,
                     timeout=timeout,
                 )
-                exited_at = time.monotonic()
-                stdout, stderr = _script_text(raw_stdout), _script_text(raw_stderr)
-            except subprocess.TimeoutExpired:
-                # Popen.communicate does not kill the child on timeout
-                # (unlike subprocess.run) — clean up before re-raising.
-                _kill_proc_group(proc)
-                streams = _drain_after_kill(proc, job_id)
-                if isinstance(streams, tuple):
-                    printed = _script_output(
-                        _script_text(streams[0]),
-                        _script_text(streams[1]),
-                        envelope_tag,
-                        resolved_secret_env,
-                    )
-                    timed_out_output = {"output": printed} if printed else {}
-                raise
+            except subprocess.TimeoutExpired as timed_out:
+                exited = _output_of_an_exited_child(proc, timed_out, job_id)
+                if exited is None:
+                    # Popen.communicate does not kill the child on timeout
+                    # (unlike subprocess.run) — clean up before re-raising.
+                    _kill_proc_group(proc)
+                    streams = _drain_after_kill(proc, job_id)
+                    if isinstance(streams, tuple):
+                        printed = _script_output(
+                            _script_text(streams[0]),
+                            _script_text(streams[1]),
+                            envelope_tag,
+                            resolved_secret_env,
+                        )
+                        timed_out_output = {"output": printed} if printed else {}
+                    raise
+                raw_stdout, raw_stderr = exited
+            exited_at = time.monotonic()
+            stdout, stderr = _script_text(raw_stdout), _script_text(raw_stderr)
         finally:
             cancelled = _unregister_proc(job_id, proc)
         if cancelled:
@@ -1326,14 +1330,17 @@ def run_command_sandboxed(
                 return {"status": "error", "output": _SCRATCH_OWNER_ERROR, "exit_code": -1}
             try:
                 output, stderr_out = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _kill_proc_group(proc)
-                _drain_after_kill(proc, job_id)
-                return {
-                    "status": "error",
-                    "output": f"Error: Command timed out after {timeout}s",
-                    "exit_code": -1,
-                }
+            except subprocess.TimeoutExpired as timed_out:
+                exited = _output_of_an_exited_child(proc, timed_out, job_id)
+                if exited is None:
+                    _kill_proc_group(proc)
+                    _drain_after_kill(proc, job_id)
+                    return {
+                        "status": "error",
+                        "output": f"Error: Command timed out after {timeout}s",
+                        "exit_code": -1,
+                    }
+                output, stderr_out = exited
         finally:
             if job_id:
                 cancelled = _unregister_proc(job_id, proc)
@@ -1527,12 +1534,18 @@ if TYPE_CHECKING:  # the names an owner serves, for type checkers and IDEs
     )
     from kiro_crew.cron_script_procs import (  # noqa: F401
         _CANCELLED_PROC_JOBS,
+        _HELD_PIPES,
         _KILL_ESCALATION_GRACE_SECS,
+        _MAX_TAIL_READ,
         _P,
         _PROCS_LOCK,
         _RUN_MARKS,
         _RUNNING_PROCS,
         _SPAWNING_JOBS,
+        _close_pipes,
+        _drop_until_closed,
+        _read_so_far,
+        _read_what_it_holds,
         _resolve_safe_pgid,
         kill_running_process,
     )
@@ -1550,6 +1563,7 @@ if TYPE_CHECKING:  # the names an owner serves, for type checkers and IDEs
     )
     from kiro_crew.cron_session_rows import muted_apps_from_config, session_state_rows  # noqa: F401
     from kiro_crew.env import sanitize_spec_env  # noqa: F401
+    from kiro_crew.git_coord_output import MAX_HELD_READS  # noqa: F401
     from kiro_crew.hooks import FileTooLargeError, safe_read_file_bytes_nolink  # noqa: F401
     from kiro_crew.json_line import parse_json_object_line  # noqa: F401
     from kiro_crew.loopback_http import loopback_urlopen  # noqa: F401

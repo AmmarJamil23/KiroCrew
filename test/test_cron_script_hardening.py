@@ -564,6 +564,7 @@ class TestRunScriptSandboxedTimeout:
         # Always give mocked Popen objects a real, nonexistent int pid.
         # nosemgrep: kirocrew.mock-pid-allocatable -- pre-existing literal pid on a mocked process moved verbatim; tracked for a de-flake pass
         mock_proc.pid = 2**22 + 12345  # > PID_MAX default, never a real pid
+        mock_proc.poll.return_value = None  # still running at the timeout
         mock_proc.communicate.side_effect = [sp.TimeoutExpired("cmd", 30), ("", "")]
         with (
             patch("kiro_crew.cron_script.resolve_script_path", return_value=("/f.py", "run")),
@@ -887,6 +888,7 @@ class TestPostKillDrainTimeoutHardening:
         # nosemgrep: kirocrew.mock-pid-allocatable -- pre-existing literal pid on a mocked process moved verbatim; tracked for a de-flake pass
         mock_proc.pid = 2**22 + 12345  # > PID_MAX default, never a real pid
         # BOTH the initial read and the post-kill drain time out.
+        mock_proc.poll.return_value = None  # still running at the timeout
         mock_proc.communicate.side_effect = sp.TimeoutExpired("cmd", 30)
         with (
             patch("kiro_crew.cron_script.resolve_script_path", return_value=("/f.py", "run")),
@@ -913,6 +915,7 @@ class TestPostKillDrainTimeoutHardening:
         # nosemgrep: kirocrew.mock-pid-allocatable -- literal pid above PID_MAX on a mocked process, as the test above
         mock_proc.pid = 2**22 + 12345  # > PID_MAX default, never a real pid
         # The run's read times out; the post-kill drain returns what was printed.
+        mock_proc.poll.return_value = None  # still running at the timeout
         mock_proc.communicate.side_effect = [
             sp.TimeoutExpired("cmd", 30),
             ("step 1 done\nwaiting on the API\n", "slow\n"),
@@ -942,6 +945,7 @@ class TestPostKillDrainTimeoutHardening:
         mock_proc = MagicMock()
         # nosemgrep: kirocrew.mock-pid-allocatable -- pre-existing literal pid on a mocked process moved verbatim; tracked for a de-flake pass
         mock_proc.pid = 2**22 + 12345  # > PID_MAX default, never a real pid
+        mock_proc.poll.return_value = None  # still running at the timeout
         mock_proc.communicate.side_effect = sp.TimeoutExpired("cmd", 30)
         with (
             patch("subprocess.Popen", return_value=mock_proc),
