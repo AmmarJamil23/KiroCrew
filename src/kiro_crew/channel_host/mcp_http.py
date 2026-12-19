@@ -2,18 +2,30 @@
 
 Only what the events shim needs: ``initialize``, ``notifications/initialized``
 and ``tools/call``. The server is one this host started on loopback, so the URL
-is ours, redirects are refused and no header leaves this machine.
+is ours, redirects are refused and no header leaves this machine. The port can
+still change hands when the server exits, so each new connection writes nothing
+until the server that accepted it is this OS user's, read from that connection's
+own server end (``platform_compat.loopback_peer_is_this_users``); otherwise the
+request fails and the key is not sent. A request also goes out only while *live*
+answers yes (``ServerProcess.serving``), which is readiness alone: the server the
+host found listening still runs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import types
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 from kiro_crew.mcp_discovery_remote import _read_jsonrpc_response
+
+if TYPE_CHECKING:
+    from aiohttp.client_proto import ResponseHandler
+    from aiohttp.tracing import Trace
 
 #: A handshake revision the pinned server SDK accepts with plain ``initialize``.
 PROTOCOL_VERSION = "2025-06-18"
@@ -24,9 +36,37 @@ class ChannelServerError(Exception):
     """The server could not be reached, or answered with an error."""
 
 
+class _ThisUsersConnector(aiohttp.TCPConnector):
+    """A connector whose new connections carry nothing until their server is this user's."""
+
+    async def _create_connection(
+        self, req: aiohttp.ClientRequest, traces: list[Trace], timeout: aiohttp.ClientTimeout
+    ) -> ResponseHandler:
+        from kiro_crew.platform_compat import loopback_peer_is_this_users
+
+        proto = await super()._create_connection(req, traces, timeout)
+        ours: bool | None = None
+        try:
+            sock = None if proto.transport is None else proto.transport.get_extra_info("socket")
+            if sock is not None:
+                ours = await asyncio.to_thread(
+                    loopback_peer_is_this_users, sock.getsockname(), sock.getpeername()
+                )
+        except OSError:  # reset before it could be read
+            ours = None
+        except BaseException:
+            proto.close()
+            raise
+        if ours is not True:
+            proto.close()
+            raise aiohttp.ClientConnectionError("the server it reached is not run by this user")
+        return proto
+
+
 class McpHttpClient:
-    def __init__(self, url: str, key: str):
+    def __init__(self, url: str, key: str, *, live: Callable[[], bool] | None = None):
         self.url = url
+        self._live = live
         self._headers = {
             "Authorization": f"Bearer {key}",
             "Accept": "application/json, text/event-stream",
@@ -36,7 +76,7 @@ class McpHttpClient:
         self._id = 0
 
     async def __aenter__(self) -> "McpHttpClient":
-        self._session = aiohttp.ClientSession()
+        self._session = aiohttp.ClientSession(connector=_ThisUsersConnector())
         try:
             await self._initialize()
         except BaseException:
@@ -55,6 +95,8 @@ class McpHttpClient:
 
     async def _post(self, body: dict[str, Any], timeout: float) -> dict[str, Any] | None:
         assert self._session is not None
+        if self._live is not None and not self._live():
+            raise ChannelServerError("the server is not running")
         try:
             async with self._session.post(
                 self.url,

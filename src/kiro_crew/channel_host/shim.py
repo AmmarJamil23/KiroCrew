@@ -142,12 +142,16 @@ class EventsShim:
         *,
         timeout_ms: int = POLL_TIMEOUT_MS,
         proof: Callable[[], tuple[int, bytes]] = lambda: (0, b""),
+        live: Callable[[], bool] | None = None,
     ):
         self.server, self.bot, self.url, self.key = server, bot, url, events_key
         self.cursors, self.deliver, self.timeout_ms = cursors, deliver, timeout_ms
         #: The running server's start number, and the secret that start handed the
         #: host (empty for none): see ``_vouched``.
         self.proof = proof
+        #: Whether the server may be sent the events key now (``McpHttpClient``):
+        #: every request of a poll asks it, a reconnect included.
+        self.live = live
         #: The event ``run`` polls for.
         self.event_name = _EVENT_NAME
         # Read from the store when ``run`` starts, off the event loop.
@@ -289,7 +293,7 @@ class EventsShim:
 
     def _connect(self) -> Any:
         """The connection ``run`` polls on, as an async context manager."""
-        return McpHttpClient(self.url(), self.key)
+        return McpHttpClient(self.url(), self.key, live=self.live)
 
     async def _poll(self, client: Any, name: str, cursor: str, timeout_ms: int) -> dict[str, Any]:
         """One ``events_poll`` page (the SEP-3415 ``events/poll`` shape, as a tool)."""

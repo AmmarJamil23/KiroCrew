@@ -686,7 +686,7 @@ class TestBoot:
         told: list[tuple[str, dict[str, Any]]] = []
 
         class Client:
-            def __init__(self, url: str, key: str) -> None:
+            def __init__(self, url: str, key: str, **kw: Any) -> None:
                 self.key = key
 
             async def __aenter__(self) -> Any:
