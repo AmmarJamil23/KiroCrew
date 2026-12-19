@@ -336,7 +336,7 @@ def rewrite_mate_overlays(
     *,
     overlay_dir: Path,
     taken_identities: Collection[str] | None,
-    publish: Callable[[dict[str, Any], Path], int | None],
+    publish: Callable[[dict[str, Any], Path, Path], int | None],
     agents_dir: Path | None = None,
 ) -> MatePass:
     """Write the crewmate overlays of one pass, then prune the stale ones.
@@ -346,9 +346,9 @@ def rewrite_mate_overlays(
     that cannot be read): then no crewmate overlay is written, since a collision
     could not be ruled out. *agents_dir* is that half's source folder: a crewmate
     whose file id it also holds a spec for gets no overlay, the binding
-    ``mate_worker.mate_file_for_member`` refuses. *publish* rewrites one spec and
-    writes it to the given path, returning its wrapped-server count or ``None``
-    when the write failed.
+    ``mate_worker.mate_file_for_member`` refuses. *publish* rewrites one spec, read
+    from the crewmate file given third, and writes it to the path given second,
+    returning its wrapped-server count or ``None`` when the write failed.
     """
     out = MatePass(incomplete=not sources.complete, declared_incomplete=sources.declared_incomplete)
     target_dir = mate_overlay_dir(overlay_dir)
@@ -388,7 +388,7 @@ def _write_each(
     sources: MateSources,
     target_dir: Path,
     taken: set[str],
-    publish: Callable[[dict[str, Any], Path], int | None],
+    publish: Callable[[dict[str, Any], Path, Path], int | None],
     out: MatePass,
     agents_dir: Path | None = None,
 ) -> None:
@@ -467,7 +467,7 @@ def _write_each(
         claimed.setdefault(overlay_name.casefold(), overlay_name)
         # The file's own ``name`` is not trusted for the identity: it is the id.
         spec["name"] = identity
-        wrapped = publish(spec, target_dir / overlay_name)
+        wrapped = publish(spec, target_dir / overlay_name, path)
         if wrapped is None:
             out.incomplete = True
             continue

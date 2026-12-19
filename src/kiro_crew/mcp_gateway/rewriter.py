@@ -1107,6 +1107,7 @@ def rewrite_agents(
                 notes=notes,
                 approvals=approvals,
                 scope_muted=scope_muted,
+                spec_path=path,
             )
             _collect_target_env(new_spec.get("mcpServers", {}), target_env, target_key_owners)
             target = overlay_dir / overlay_name
@@ -1182,7 +1183,7 @@ def rewrite_agents(
         # only under the guard below, which a fault in here never gets past.
         kept_names = kept_identities(overlay_dir, transient_keep)
 
-        def _publish_mate(spec: dict[str, Any], target: Path) -> int | None:
+        def _publish_mate(spec: dict[str, Any], target: Path, source: Path) -> int | None:
             # The agent loop's rewrite and publish, for one crewmate file. No
             # settings injection and no keep: a failure leaves no overlay, and
             # no sidecar of this crewmate either.
@@ -1212,6 +1213,7 @@ def rewrite_agents(
                     notes=notes,
                     approvals=approvals,
                     scope_muted=scope_muted,
+                    spec_path=source,
                 )
                 try:
                     atomic_write(
@@ -1567,6 +1569,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.mcp_gateway.rewriter_spec import (  # noqa: F401
         _WINDOWS_CMD_LINE_LIMIT,
         UNPOOLABLE_SERVERS,
+        _absolute_command_fault,
         _admit_launch,
         _build_stub_entry,
         _hashable_args,
