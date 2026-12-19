@@ -898,6 +898,58 @@ def _save_slot_to_history(
                     slot.key,
                     history_key,
                 )
+            # A dashboard chat grows only through this save, so it is rotated here
+            # as an append is: otherwise every later whole-file write (the turn
+            # marker, a metadata edit, the index rebuild) costs the chat's whole
+            # life. Only the frozen prefix may leave; the window's rows stay. The
+            # witnesses stamped above name the pre-rotation file's identity, so the
+            # rotated file fails them and they are rebuilt. A save of a caller's own
+            # snapshot (a rewind, an edit) does not rotate: its caller puts back the
+            # count it read afterwards, which would then name the pre-rotation file
+            # on the new generation. The next ordinary save rotates instead.
+            left = 0
+            if messages is None:
+                try:
+                    left = state.conversation_log._maybe_rotate(
+                        path, history_key, drop_at_most=disk_older
+                    )
+                except Exception:
+                    logger.warning("Could not rotate %s after its save", history_key, exc_info=True)
+            # The slot's count is re-based on the rotated file now, as the next save
+            # would: a page read before that save checks the count against the file,
+            # and a stale one sends every page to the archive-reading reader. Only a
+            # count this save set is moved; any other is left to the next save.
+            if (
+                left
+                and slot_history_key(slot) == history_key
+                and slot._disk_older_count == disk_older
+                and slot._disk_older_generation == _post_write_generation
+            ):
+                generation = state.conversation_log.rotation_generation(history_key)
+                rows = _write_guards.prefix_rows_after_rotation(
+                    slot,
+                    path,
+                    {"rotation_generation": generation},
+                    _post_write_generation,
+                    window,
+                )
+                if rows is not None and rows <= disk_older:
+                    moved = disk_older - rows
+                    # The durable count is an absolute position base (session-control
+                    # cursors, turn ordinals) and stays. The gap records how many of
+                    # its rows left the live file on this generation, so a page can
+                    # still check the raw count against it (slot_detail); a gap that
+                    # disagrees with the counters is left stale and the page reads
+                    # the full corpus.
+                    gap_generation, gap = slot._disk_older_rotated_gap
+                    if gap_generation != _post_write_generation:
+                        gap = 0
+                    if slot._disk_older_durable_count - slot._disk_older_count == gap:
+                        slot._disk_older_rotated_gap = (generation, gap + moved)
+                    # A decrement, not ``= rows``: a window trim on the loop may have
+                    # credited the count while the rotated file was read.
+                    slot._disk_older_count = max(0, slot._disk_older_count - moved)
+                    slot._disk_older_generation = generation
             state.conversation_log._invalidate_cache(history_key)
             state.conversation_log.note_tab_id(history_key, tab_id)
             return True

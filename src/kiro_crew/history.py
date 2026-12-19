@@ -1181,8 +1181,8 @@ class ConversationLog:
     def _rewrite_session_locked(self, key: str, messages: list[dict]) -> None:
         self._rewrite_coordinator._rewrite_session_locked(key, messages)
 
-    def _maybe_rotate(self, path: Path, key: str) -> None:
-        self._rewrite_coordinator._maybe_rotate(path, key)
+    def _maybe_rotate(self, path: Path, key: str, *, drop_at_most: int | None = None) -> int:
+        return self._rewrite_coordinator._maybe_rotate(path, key, drop_at_most=drop_at_most)
 
     # -- Transcript locks and delete-in-flight marks (``history_locks``).
     _file_lock = _history_locks._file_lock

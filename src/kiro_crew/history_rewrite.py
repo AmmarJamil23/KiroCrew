@@ -507,9 +507,11 @@ def _facade_archive_lines(
     reason: str,
     *,
     base: Path | None = None,
+    retain: bool = False,
 ) -> Path | None:
     """Honor post-construction patches of the facade archive helper."""
-    return _history_facade()._archive_lines(key, lines, reason, base=base)
+    extra = {"retain": True} if retain else {}
+    return _history_facade()._archive_lines(key, lines, reason, base=base, **extra)
 
 
 class HistoryRewriteCoordinator:
@@ -607,18 +609,32 @@ class HistoryRewriteCoordinator:
         _history_facade()._restore_mtime(path, prev_mtime)
         self._log._invalidate_cache(key)
 
-    def _maybe_rotate(self, path: Path, key: str) -> None:
+    def _maybe_rotate(self, path: Path, key: str, *, drop_at_most: int | None = None) -> int:
         """Rotate an oversized transcript while its facade lock is held.
 
         ``key`` is the logical spelling used by cache readers.  The path stem is
         lossy, so invalidation must use ``key`` even though archive filenames
         continue to use ``path.stem`` for byte-compatible behavior.
+
+        ``drop_at_most`` bounds how many of the oldest rows may leave the file. A
+        slot save passes its frozen-prefix count, so the rows its open window
+        holds always stay in the live file, whatever their size. The segment such
+        a save cuts is marked ``retain``: archive retention leaves it, as it leaves
+        rows in the live file, and only deleting the chat removes it.
+
+        Returns how many message rows left the live file (0 when it did not rotate).
         """
+        # A save whose prefix is shorter than the rows a rotation keeps would cut a
+        # segment of a few rows: the prefix waits until it is worth a segment, and the
+        # save does not read the file for it (a window over the byte budget does that
+        # on every save otherwise).
+        if drop_at_most is not None and drop_at_most < _facade_session_keep_lines():
+            return 0
         try:
             if path.stat().st_size <= _facade_session_max_bytes():
-                return
+                return 0
         except OSError:
-            return
+            return 0
 
         # Rotation follows a genuine append.  Keep that append's mtime instead
         # of restamping the session when the retained tail is rewritten.
@@ -627,7 +643,7 @@ class HistoryRewriteCoordinator:
         metadata_line = lines[0] if lines and '"_type"' in lines[0] else ""
         message_lines = lines[1:] if metadata_line else lines[:]
         if not message_lines:
-            return
+            return 0
         metadata_bytes = len(metadata_line.encode("utf-8"))
 
         def kept_bytes(count: int) -> int:
@@ -637,13 +653,14 @@ class HistoryRewriteCoordinator:
 
         # First apply the line cap, then shrink the tail until it also fits the
         # byte budget.  This handles sessions made of a few very large rows.
-        keep_count = min(_facade_session_keep_lines(), len(message_lines))
-        while keep_count > 1 and kept_bytes(keep_count) > _facade_session_max_bytes():
+        floor = 1 if drop_at_most is None else max(1, len(message_lines) - drop_at_most)
+        keep_count = max(min(_facade_session_keep_lines(), len(message_lines)), floor)
+        while keep_count > floor and kept_bytes(keep_count) > _facade_session_max_bytes():
             keep_count -= 1
         if keep_count >= len(message_lines):
             # A single unsplittable message may exceed the complete budget.
             # Rewriting would drop nothing, so leave the transcript intact.
-            return
+            return 0
 
         kept = message_lines[-keep_count:]
         dropped = message_lines[:-keep_count]
@@ -671,6 +688,7 @@ class HistoryRewriteCoordinator:
                 to_archive,
                 reason="rotate",
                 base=self._log._dir,
+                retain=drop_at_most is not None,
             )
         except Exception:
             # Fail closed: until the archive lands this transcript is the rows'
@@ -683,7 +701,7 @@ class HistoryRewriteCoordinator:
                 path.stem,
                 exc_info=True,
             )
-            return
+            return 0
         history_archive_text.remember_segment(archived, to_archive)
 
         # Retained row offsets have changed.  Reset consolidation progress and
@@ -719,6 +737,7 @@ class HistoryRewriteCoordinator:
             len(lines),
             len(kept) + (1 if metadata_line else 0),
         )
+        return len(dropped)
 
 
 __all__ = ["HistoryRewriteCoordinator"]

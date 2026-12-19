@@ -212,6 +212,66 @@ async def settle(
     return rows, total + archived, True, start + archived, plan and (placed, 0, 0)
 
 
+#: Rows :func:`archive_page` reads at a time while it looks for the prompt above a page.
+_PROMPT_CHUNK_ROWS = 200
+
+
+def in_archive(archived: int | None, before: int | None) -> bool:
+    """Whether a page ending at *before* holds only archived rows, so :func:`archive_page` serves it."""
+    return bool(archived) and before is not None and 0 < before <= (archived or 0)
+
+
+async def archive_page(
+    conv_log: ConversationLog,
+    key: str,
+    newest: Page,
+    archived: int | None,
+    *,
+    before: int,
+    limit: int,
+    with_prompt: bool,
+) -> Page | None:
+    """The page of *limit* rows ending at *before*, read from the archive itself; or ``None``.
+
+    *newest* is the chat's newest page as :func:`settle` placed it, read only for
+    the corpus total, which counts the live rows and the unsaved tail the archive
+    does not hold. Only the page's rows (and, *with_prompt*, the rows the prompt
+    scan reads above it) are read, so a page deep in a long chat costs what a
+    page of the live file costs. ``None`` sends the caller to the full reader:
+    the record does not vouch for the archive, or a rotation landed under the read.
+    """
+    from kiro_crew.history_archive_rows import read_rotated_range
+
+    start = max(0, before - limit)
+    scan = with_prompt and start > 0
+
+    def _read() -> tuple[list[dict], prompt_above.Found | None] | None:
+        # The archived rows are the first chain member's (``count`` vouches for that).
+        live = conv_log._path((conv_log.chained_keys(key) or [key])[0])
+        rows = read_rotated_range(conv_log._dir, live, start, before)
+        if rows is None:
+            return None
+        # Newest first, a chunk at a time, as the full reader's scan reads them:
+        # a prompt is usually a few rows up, and a chunk costs what a page does.
+        found: prompt_above.Found | None = None
+        end = start if scan else 0
+        stop = max(0, start - prompt_above.PROMPT_ABOVE_SCAN_ROWS)
+        while found is None and end > stop:
+            first = max(stop, end - _PROMPT_CHUNK_ROWS)
+            above = read_rotated_range(conv_log._dir, live, first, end)
+            if above is None:
+                return None
+            found = prompt_above.newest_prompt_in(above, first, budget=len(above))
+            end = first
+        return rows, found
+
+    got = await asyncio.to_thread(_read)
+    if got is None or await asyncio.to_thread(count, conv_log, key) != archived:
+        return None
+    rows, found = got
+    return rows, newest[1], start > 0, start, (found, 0, 0) if scan else None
+
+
 def page_reader(conv_log: ConversationLog | None) -> CorpusPages | None:
     """What a reader that indexes a chat's rows as slot detail does pages through. No IO.
 

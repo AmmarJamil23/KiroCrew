@@ -640,6 +640,19 @@ def _durable_prefix_counter(slot: "_ChatSlot") -> int:
     return -1 if value is None else int(value)
 
 
+def _rotated_gap(slot: "_ChatSlot") -> int:
+    """Rows of the durable count a save's rotation moved out of the live file, on this generation.
+
+    0 for a gap recorded on another generation, so the raw and durable counters
+    must then agree exactly.
+    """
+    gap = getattr(slot, "_disk_older_rotated_gap", None)
+    if not isinstance(gap, tuple) or len(gap) != 2:
+        return 0
+    generation, rows = gap
+    return int(rows) if generation == getattr(slot, "_disk_older_generation", None) else 0
+
+
 def _bounded_slot_page(
     conversation_log: Any,
     slot: "_ChatSlot",
@@ -671,7 +684,7 @@ def _bounded_slot_page(
     when the window starts on disk where its row count says (``archived_prefix``).
     """
     disk_older_count, _window = snapshot
-    if disk_older_count != durable_prefix_count:
+    if disk_older_count + _rotated_gap(slot) != durable_prefix_count:
         # Deterministic for this snapshot (both counters are slot state, not file
         # state), so retrying re-reads nothing new: hand over to the full reader.
         raise _DurablePrefixMismatch("raw and durable history prefix counters differ")
@@ -1116,8 +1129,16 @@ async def api_chat_slot_detail(request: web.Request) -> web.Response:
         except Exception:
             logger.warning("rotated-archive read failed for %s", history_key, exc_info=True)
             return history_corpus_unreadable()
-        requires_full_reader = archived_prefix.reaches(archived, before, read_limit)
-        live_before = before - archived if before is not None and archived else before
+        # A page wholly in the archived rows reads only its own rows from the archive;
+        # the live chain is then read for its newest row only, to place the total.
+        in_archive = archived_prefix.in_archive(archived, before)
+        page_limit, page_prompt = (1, False) if in_archive else (read_limit, want_prompt_above)
+        requires_full_reader = not in_archive and archived_prefix.reaches(
+            archived, before, read_limit
+        )
+        live_before = (
+            None if in_archive else before - archived if before is not None and archived else before
+        )
 
         # A sidebar row whose window has not loaded holds no rows in memory, so
         # its page is read straight from disk and the window stays unloaded:
@@ -1133,7 +1154,7 @@ async def api_chat_slot_detail(request: web.Request) -> web.Response:
                 _window_tail.read_row_page,
                 state.conversation_log,
                 history_key,
-                limit=read_limit,
+                limit=page_limit,
                 before=live_before,
             )
             # A load that landed during the read may have appended rows the
@@ -1145,7 +1166,7 @@ async def api_chat_slot_detail(request: web.Request) -> web.Response:
 
                 row_plan = (
                     (None, row_page[3], _prompt_above.PROMPT_ABOVE_SCAN_ROWS)
-                    if want_prompt_above and row_page[2]
+                    if page_prompt and row_page[2]
                     else None
                 )
                 bounded_page = (*row_page, row_plan)
@@ -1178,13 +1199,13 @@ async def api_chat_slot_detail(request: web.Request) -> web.Response:
                         state.conversation_log,
                         paged_slot,
                         history_key,
-                        limit=read_limit,
+                        limit=page_limit,
                         before=live_before,
                         snapshot=tail_snapshot,
                         # The count the PAGE witness holds, so the read is measured
                         # against the observation it is checked against.
                         durable_prefix_count=view.durable_older,
-                        prompt_above=want_prompt_above,
+                        prompt_above=page_prompt,
                         rotated=bool(archived),
                     )
                 except (
@@ -1272,6 +1293,23 @@ async def api_chat_slot_detail(request: web.Request) -> web.Response:
             except Exception:
                 logger.warning("rotated-archive re-probe failed for %s", history_key, exc_info=True)
                 return history_corpus_unreadable()
+            if bounded_page is not None and in_archive and before is not None:
+                # The settled newest page places the total; the page itself is
+                # read by row offset from the archive. ``None`` (the archive
+                # moved, or an index disagrees with its record) is the full reader's.
+                try:
+                    bounded_page = await archived_prefix.archive_page(
+                        state.conversation_log,
+                        history_key,
+                        bounded_page,
+                        archived,
+                        before=before,
+                        limit=read_limit,
+                        with_prompt=want_prompt_above,
+                    )
+                except (OSError, ValueError, RecursionError):
+                    logger.debug("archive page read fell back for %s", history_key, exc_info=True)
+                    bounded_page = None
 
         if bounded_page is not None:
             messages, total, has_more, next_before, prompt_plan = bounded_page

@@ -109,7 +109,8 @@ _BASE_NAMES = frozenset("""
         _report_lost_queued_prompts _reset_slot_session _reset_slot_session_or_warn
         _resettle_restricted_key _resolve_stop_event _restore_dismissed_source_links
         _restore_model_fields _restore_slot_nudge_loop _restored_agent_name _restored_mode
-        _resume_refusal_response _resume_session_identity _retire_slot_nudge_loop _run_chat
+        _resume_refusal_response _resume_session_identity _retire_slot_nudge_loop _rotated_gap
+        _run_chat
         _same_persisted_body _save_recent_project _send_binds_agent _send_harness_command
         _send_writes_persona _settle_discarded_stage_deliveries
         _slot_agent_autocompact_fields _slot_next_agent_autocompact_default _slot_not_found
@@ -558,6 +559,7 @@ slot_detail | _context_snapshot_fields | async function
 slot_detail | _context_snapshot_fields_inner | async function
 slot_detail | _load_redacted | function
 slot_detail | _same_persisted_body | function
+slot_detail | _rotated_gap | function
 slot_detail | _is_answered_permission | function
 slot_detail | _snapshot_slot_window | function
 slot_detail | _append_unflushed_tail_from_offset | function

@@ -20,6 +20,8 @@ import hashlib
 import json
 import logging
 import os
+import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime
@@ -362,12 +364,17 @@ _digest_memo: "_LRUCache[_DigestEntry]" = _LRUCache(
 )
 
 
-def _digest_lines(lines: Iterable[str]) -> _DigestEntry:
-    """The first row's instant and every row's whole-row digest, for *lines*."""
+def _digest_lines(lines: Iterable[str], *, pause: float = 0.0) -> _DigestEntry:
+    """The first row's instant and every row's whole-row digest, for *lines*.
+
+    With *pause*, sleeps that long after each ``_DIGEST_CHUNK_ROWS`` lines.
+    """
     first: float | None = None
     seen_row = False
     digests: set[bytes] = set()
-    for line in lines:
+    for index, line in enumerate(lines):
+        if pause and index and index % _DIGEST_CHUNK_ROWS == 0:
+            time.sleep(pause)
         row = _line_row(line)
         if row is None:
             continue
@@ -396,10 +403,40 @@ def _segment_digests(path: Path) -> _DigestEntry | None:
     return entry
 
 
+#: A segment with more rows than this is digested on a background thread, so the
+#: rotation that wrote it does not hold the transcript lock for it: the first
+#: rotation of a chat that never rotated moves its whole history (seconds of
+#: digests). A rotation that runs before the digests land reads the segment back.
+_REMEMBER_INLINE_ROWS = 20_000
+#: The background digests sleep this long after each chunk of rows, so the event
+#: loop is not left waiting on the GIL while they run: they are needed only by
+#: the next rotation, which is a whole ``_SESSION_MAX_BYTES`` of rows away.
+_DIGEST_CHUNK_ROWS = 200
+_DIGEST_PAUSE_SECS = 0.02
+
+
 def remember_segment(path: Path | None, lines: Sequence[str]) -> None:
     """Hold the digests of the segment a rotation just wrote, so no later one reads it back."""
-    if path is not None and (key := _segment_key(path)) is not None:
+    if path is None or (key := _segment_key(path)) is None:
+        return
+    segment = path
+
+    def _remember() -> None:
         _digest_memo[key] = _digest_lines(lines)
+
+    def _remember_large() -> None:
+        _digest_memo[key] = _digest_lines(lines, pause=_DIGEST_PAUSE_SECS)
+        # A segment this large is a long chat's history, which "load earlier" pages
+        # into: its row index is built here, while the file is in the page cache,
+        # rather than by the first such page.
+        from kiro_crew.history_archive_rows import warm_row_offsets
+
+        warm_row_offsets(segment)
+
+    if len(lines) <= _REMEMBER_INLINE_ROWS:
+        _remember()
+    else:
+        threading.Thread(target=_remember_large, name="archive-digests", daemon=True).start()
 
 
 def already_archived(base_dir: Path, key: str, dropped: Sequence[str]) -> set[int]:
@@ -421,6 +458,11 @@ def already_archived(base_dir: Path, key: str, dropped: Sequence[str]) -> set[in
     found is archived as before, so a miss costs disk, never a row. Raises
     ``OSError`` when the archive directory cannot be listed.
     """
+    segments = rotated_segment_paths(base_dir, key)
+    if not segments:
+        # A chat's first rotation has nothing to compare against; digesting every
+        # dropped row would only cost time (seconds for a chat that never rotated).
+        return set()
     wanted: dict[bytes, list[int]] = {}
     oldest: float | None = None
     for index, line in enumerate(dropped):
@@ -432,7 +474,7 @@ def already_archived(base_dir: Path, key: str, dropped: Sequence[str]) -> set[in
         if at is not None and (oldest is None or at < oldest):
             oldest = at
     found: set[int] = set()
-    for path in reversed(rotated_segment_paths(base_dir, key) if wanted else []):
+    for path in reversed(segments if wanted else []):
         try:
             entry = _segment_digests(path)
         except (OSError, ValueError, RecursionError):

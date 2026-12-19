@@ -357,6 +357,7 @@ from kiro_crew.dashboard.chat_api.slot_detail import (  # noqa: F401
     _load_redacted,
     _note_owner_focus,
     _oldest_over_byte_budget,
+    _rotated_gap,
     _same_persisted_body,
     _snapshot_slot_window,
     api_chat_slot_detail,
