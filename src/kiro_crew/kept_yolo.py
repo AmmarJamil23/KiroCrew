@@ -168,7 +168,13 @@ def keeps(source: str) -> bool:
 
 
 def commit_grant(
-    source: str, *, permanent: bool, ttl: int, at: float, install: Callable[[], bool]
+    source: str,
+    *,
+    permanent: bool,
+    ttl: int,
+    at: float,
+    install: Callable[[], bool],
+    fence: Callable[[], bool] | None = None,
 ) -> bool | None:
     """Put the record of a grant about to be armed on disk, then arm it with *install*.
 
@@ -183,6 +189,9 @@ def commit_grant(
     arm's own wall-clock activation time, so the record's deadline is the one the
     grant gets. When the arm is refused, the record is synced again from the grant
     in force (a re-arm refused while the earlier grant stays keeps its record).
+    *fence*, when given, is asked under the record's writer lock first, then before
+    the write, the rename and *install*: False arms nothing and answers as a newer
+    change does; it leaves the generation alone and queues no sync.
     Never raises.
     """
     home = config_dir()
@@ -195,6 +204,9 @@ def commit_grant(
     }
     global _gen
     with _io_lock:
+        if fence is not None and not fence():
+            # Refused before it counts as a change, so it cancels no newer arm.
+            return kept_grants.STALE
         # A change of its own: a sync queued earlier, from state without this grant,
         # must not remove the record this arm puts in place.
         _gen += 1
@@ -212,12 +224,16 @@ def commit_grant(
         "yolo",
         lambda: body,
         lock=_io_lock,
-        still=lambda: _gen == gen,
+        still=lambda: (fence is None or fence()) and _gen == gen,
         publish=_publish,
         home=home,
     )
     if result is True and installed:
         return True
+    if fence is not None and not fence():
+        # The Off that overtook this arm removes the record itself (``drop_record``);
+        # a sync here would count as a change and cancel a newer arm being saved.
+        return False if result is True else result
     request_sync()
     return False if result is True else result
 
