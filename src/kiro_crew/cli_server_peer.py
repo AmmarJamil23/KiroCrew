@@ -202,6 +202,26 @@ def _existing_dashboard_socket(port: int) -> str:
     return socket_path if os.path.exists(socket_path) else ""
 
 
+def _name_own_session(req: "urllib.request.Request") -> None:
+    """Add this process's own attested session when *req* names none.
+
+    The key goes out only beside the session token it was resolved from, because
+    the gateway accepts a declared key only behind an attestation. A process with
+    no session token sends the request it always sent.
+    """
+    if req.get_header("X-session-key"):
+        return
+    from kiro_crew.session_token_sig import session_key_from_env_token, session_token_header
+
+    token = session_token_header()
+    session_key = session_key_from_env_token() if token else ""
+    # A key that cannot travel in a header is left off rather than sent mangled.
+    if session_key and session_key.isascii() and session_key.isprintable():
+        for name, value in token.items():
+            req.add_header(name, value)
+        req.add_header("X-Session-Key", session_key)
+
+
 def _owner_verified_secret_urlopen(
     req: "urllib.request.Request",
     port: int,
@@ -284,7 +304,13 @@ def _owner_verified_secret_urlopen(
     on top of the recorded gateway: the check is on the connection that carries
     the credential, so a gateway that replaced the expected one and wrote its own
     record in between is refused too.
+
+    A request that names no session is given the session this process belongs to,
+    when one resolves: a command run from an agent session's shell acts for that
+    session, not for the person. From the person's own terminal nothing resolves
+    and the request is sent as built.
     """
+    _name_own_session(req)
     # Passed on only when set, so a stand-in for either hook keeps its signature.
     pinned = {} if expect_pid is None else {"expect_pid": expect_pid}
     socket_path = _existing_dashboard_socket(port)

@@ -832,9 +832,20 @@ def _cold_sessionless_log_window(_floor_monkeypatch):
     if module is not None:
         _floor_monkeypatch.setattr(module, "_SESSIONLESS_COUNTS", Counter())
         _floor_monkeypatch.setattr(module, "_sessionless_log_last", {})
-        _floor_monkeypatch.setattr(module, "_SESSIONLESS_UNCHECKED", Counter())
-        _floor_monkeypatch.setattr(module, "_sessionless_unchecked_last", {})
-        _floor_monkeypatch.setattr(module, "_log_lookups_in_flight", 0)
+
+
+@per_test_guard
+def _empty_spawned_child_attribution(_floor_monkeypatch):
+    """Give each test an empty record of spawned backend children.
+
+    A fake child one test spawned (whose ``poll()`` never reports an exit) must not
+    be attributed in a later test. Patched only when the module is already imported.
+    """
+    import weakref
+
+    module = sys.modules.get("kiro_crew.apps.backend_runtime.ports")
+    if module is not None and hasattr(module, "_spawned_children"):
+        _floor_monkeypatch.setattr(module, "_spawned_children", weakref.WeakKeyDictionary())
 
 
 @per_test_guard

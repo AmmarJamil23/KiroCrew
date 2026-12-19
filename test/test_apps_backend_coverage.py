@@ -304,6 +304,57 @@ class TestSpawnedBackendOwnsPid:
         assert bmod.spawned_backend_owner(44) == "second"
         assert bmod.spawned_backend_owner(22) is None
 
+    def test_an_unpublished_child_is_attributed_but_never_admitted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A child still starting or stopping keeps its app for attribution only."""
+        from kiro_crew.apps.backend_runtime import ports
+        from kiro_crew.testing.ids import unallocatable_pids
+
+        live_pid, dead_pid = unallocatable_pids(2)
+
+        class _Child:
+            def __init__(self, pid: int, rc: int | None) -> None:
+                self.pid, self._rc = pid, rc
+
+            def poll(self) -> int | None:
+                return self._rc
+
+        live, dead = _Child(live_pid, None), _Child(dead_pid, 1)
+        monkeypatch.setattr(bmod, "_processes", {})
+        monkeypatch.setattr(ports, "_spawned_children", {live: "booting", dead: "crashed"})
+        assert bmod.spawned_child_app(live_pid) == "booting"
+        assert bmod.spawned_child_app(dead_pid) is None
+        assert dead not in ports._spawned_children
+        assert bmod.spawned_backend_owner(live_pid) is None
+
+    def test_a_spawned_child_is_attributed_from_its_start_and_released_with_it(self) -> None:
+        """The child is recorded inside the spawn, and a dropped Popen is not kept alive."""
+        import gc
+
+        from kiro_crew.apps.backend_runtime import ports
+        from kiro_crew.testing.ids import UNALLOCATABLE_PID
+
+        class _Child:
+            pid = UNALLOCATABLE_PID
+
+            def poll(self) -> int | None:
+                return None
+
+        seen_during_start: list[bool] = []
+
+        def start() -> _Child:
+            child = _Child()
+            seen_during_start.append(ports._spawn_attribution_lock.locked())
+            return child
+
+        child = ports._attributed_spawn("booting", start)
+        assert seen_during_start == [True]
+        assert bmod.spawned_child_app(UNALLOCATABLE_PID) == "booting"
+        del child
+        gc.collect()
+        assert bmod.spawned_child_app(UNALLOCATABLE_PID) is None
+
     def test_no_owner_is_named_for_a_dead_or_adopted_record(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

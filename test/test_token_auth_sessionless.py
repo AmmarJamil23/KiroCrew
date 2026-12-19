@@ -1,11 +1,13 @@
 """Internal-secret calls that name no session, from a caller the kernel does not place on the host.
 
 ``dashboard.token_auth_sessionless`` checks such a call with the local owner-token
-mint's host-provenance evidence. In ``"log"`` mode (the default) it admits the call
-and writes one security-log row per caller and path per window; in ``"enforce"`` it
-refuses with 403 ``session_required``. A call that names a session, one the agent
-socket admitted on a capability, a host caller and every Windows call are never
-checked. The host check itself is replaced here: its kernel evidence is
+mint's host-provenance evidence. An app backend this gateway spawned is attributed to
+its app and held to that app's scope in both modes. For any other caller not on the
+host, ``"log"`` mode (the default) admits the call and writes one security-log row per
+caller and path per window, and ``"enforce"`` refuses with 403 ``session_required``. A
+call that names a session or that the agent socket admitted on a capability is never
+checked; a host caller and every Windows caller that is not an app backend is never
+refused. The host check itself is replaced here: its kernel evidence is
 ``member_memory_auth``'s and is pinned there.
 """
 
@@ -21,6 +23,8 @@ import pytest
 from aiohttp import web
 
 from kiro_crew.dashboard import token_auth
+from kiro_crew.internal_caller_pool import MAX_INTERNAL_CALLER_WORKERS
+from kiro_crew.testing.ids import UNALLOCATABLE_PID
 from kiro_crew.testing.wait import finished
 
 SECRET = "internal-secret-sessionless"
@@ -49,11 +53,12 @@ def host(_floor_monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Whether the caller is on the host, and how many times that was asked."""
     answer: dict[str, Any] = {"on_host": False, "asked": 0}
 
-    def _on_host(_request: object) -> bool:
+    def _on_host(_request: object) -> bool | str:
         answer["asked"] += 1
-        return bool(answer["on_host"])
+        on_host = answer["on_host"]
+        return on_host if isinstance(on_host, str) else bool(on_host)
 
-    _floor_monkeypatch.setattr(token_auth, "_caller_on_host", _on_host)
+    _floor_monkeypatch.setattr(token_auth, "_caller_placement", _on_host, raising=False)
     return answer
 
 
@@ -285,15 +290,17 @@ async def test_a_call_that_names_its_session_is_not_checked(
 
 
 @pytest.mark.asyncio
-async def test_a_platform_without_a_sandbox_is_not_checked(
+async def test_a_platform_without_a_sandbox_refuses_no_host_caller(
     monkeypatch: pytest.MonkeyPatch, sel_rows: list, host: dict
 ) -> None:
+    # Looked up all the same: an app backend is told apart on every platform.
     _mode(monkeypatch, "enforce")
     monkeypatch.setattr(token_auth, "_platform_has_sandbox", lambda: False)
     assert not await token_auth.sessionless_internal_call_refused(
         _request({}), "/api/crons", capability_granted=False
     )
-    assert host["asked"] == 0
+    assert host["asked"] == 1
+    assert not [r for r in sel_rows if r["operation"] == "internal_auth.sessionless_caller"]
 
 
 @pytest.mark.asyncio
@@ -347,86 +354,115 @@ async def test_log_counts_and_timestamps_evict_the_same_oldest_pair(
 
 
 @pytest.mark.asyncio
-async def test_log_mode_admits_unchecked_while_every_lookup_slot_is_taken(
+async def test_log_mode_waits_for_every_check_in_a_burst(
     monkeypatch: pytest.MonkeyPatch, sel_rows: list
 ) -> None:
-    from kiro_crew.dashboard import token_auth_sessionless as owner
-
+    # No call is admitted before its own lookup answers, however many are in flight.
     _mode(monkeypatch, "log")
     loop = asyncio.get_running_loop()
-    lookups: list[asyncio.Future[bool]] = []
+    lookups: list[asyncio.Future[bool | str]] = []
 
-    def _lookup(_executor: Any, _func: Any, _request: Any) -> asyncio.Future[bool]:
-        future: asyncio.Future[bool] = loop.create_future()
+    def _lookup(_executor: Any, _func: Any, _request: Any) -> asyncio.Future[bool | str]:
+        future: asyncio.Future[bool | str] = loop.create_future()
         lookups.append(future)
         return future
 
     monkeypatch.setattr(loop, "run_in_executor", _lookup)
 
-    def _check() -> Coroutine[Any, Any, bool]:
-        return token_auth.sessionless_internal_call_refused(
+    def _check() -> Coroutine[Any, Any, tuple[bool, str]]:
+        return token_auth.sessionless_internal_call_verdict(
             _request({"X-Internal-Caller": "kirocrew-dashboard"}),
             "/api/crons",
             capability_granted=False,
         )
 
-    held = [asyncio.ensure_future(_check()) for _ in range(owner._MAX_LOG_LOOKUPS_IN_FLIGHT)]
+    burst = 3 * MAX_INTERNAL_CALLER_WORKERS
+    held = [asyncio.ensure_future(_check()) for _ in range(burst)]
     for _ in range(100):
-        if len(lookups) == owner._MAX_LOG_LOOKUPS_IN_FLIGHT:
+        if len(lookups) == burst:
             break
         await asyncio.sleep(0)
     else:
         pytest.fail(f"held checks started {len(lookups)} lookups")
-    for _ in range(2):
-        assert await finished(_check(), "a check with every lookup slot taken") is False
-    assert len(lookups) == owner._MAX_LOG_LOOKUPS_IN_FLIGHT
-    assert owner._SESSIONLESS_UNCHECKED == {("kirocrew-dashboard", "/api/crons"): 2}
-    rows = [r for r in sel_rows if r["operation"] == "internal_auth.sessionless_caller"]
-    assert [(r["outcome"], r["caller"], r["resources"]) for r in rows] == [
-        ("unchecked", "kirocrew-dashboard", "/api/crons")
-    ]
+    assert not any(task.done() for task in held)
     for pending in lookups:
-        pending.set_result(False)
+        pending.set_result("probe-app")
     results = await finished(asyncio.gather(*held), "the held checks")
-    assert results == [False] * owner._MAX_LOG_LOOKUPS_IN_FLIGHT
-    assert owner._log_lookups_in_flight == 0
-    assert token_auth._SESSIONLESS_COUNTS[("kirocrew-dashboard", "/api/crons")] == (
-        owner._MAX_LOG_LOOKUPS_IN_FLIGHT
-    )
+    assert results == [(False, "probe-app")] * burst
 
 
 @pytest.mark.asyncio
-async def test_enforce_mode_checks_a_call_even_with_every_log_slot_taken(
-    monkeypatch: pytest.MonkeyPatch, sel_rows: list, host: dict
+@pytest.mark.parametrize("mode", ["log", "enforce"])
+async def test_an_app_backend_call_is_attributed_to_its_app(
+    monkeypatch: pytest.MonkeyPatch, sel_rows: list, host: dict, mode: str
 ) -> None:
-    from kiro_crew.dashboard import token_auth_sessionless as owner
-
-    _mode(monkeypatch, "enforce")
-    monkeypatch.setattr(owner, "_log_lookups_in_flight", owner._MAX_LOG_LOOKUPS_IN_FLIGHT)
-    assert await token_auth.sessionless_internal_call_refused(
+    _mode(monkeypatch, mode)
+    host["on_host"] = "probe-app"
+    verdict = await token_auth.sessionless_internal_call_verdict(
         _request({}), "/api/crons", capability_granted=False
     )
-    assert host["asked"] == 1
-    assert not owner._SESSIONLESS_UNCHECKED
+    assert verdict == (False, "probe-app")
+    rows = [r for r in sel_rows if r["operation"] == "internal_auth.sessionless_caller"]
+    assert [(r["outcome"], r["error"]) for r in rows] == [
+        ("attributed_to_app", "names no session; app=probe-app")
+    ]
 
 
 @pytest.mark.asyncio
-async def test_a_failed_log_lookup_gives_its_slot_back(
-    monkeypatch: pytest.MonkeyPatch, sel_rows: list
+@pytest.mark.parametrize("mode", ["log", "enforce"])
+async def test_an_app_backend_is_refused_a_path_outside_its_scope(
+    monkeypatch: pytest.MonkeyPatch, sel_rows: list, host: dict, mode: str
 ) -> None:
-    from kiro_crew.dashboard import token_auth_sessionless as owner
+    _mode(monkeypatch, mode)
+    host["on_host"] = "probe-app"
+    monkeypatch.setattr(token_auth, "app_token_path_allowed", lambda *_a: False)
+    seen: list[web.Request] = []
 
+    async def _handler(request: web.Request) -> web.Response:
+        seen.append(request)
+        return web.Response(text="ok")
+
+    mw = token_auth.token_auth_middleware(internal_paths=INTERNAL, internal_secret=SECRET)
+    resp = await mw(_request({}), _handler)
+    assert resp.status == 403
+    assert not seen
+    scope_rows = [r for r in sel_rows if r["operation"] == "app_scope_check"]
+    assert [(r["caller"], r["outcome"]) for r in scope_rows] == [("probe-app", "denied")]
+
+
+@pytest.mark.asyncio
+async def test_an_app_backend_reaches_its_own_scope_as_the_app(
+    monkeypatch: pytest.MonkeyPatch, sel_rows: list, host: dict
+) -> None:
+    _mode(monkeypatch, "log")
+    host["on_host"] = "probe-app"
+    monkeypatch.setattr(token_auth, "app_token_path_allowed", lambda *_a: True)
+    monkeypatch.setattr(token_auth, "_path_names_one_app", lambda _r: True)
+    seen: list[web.Request] = []
+
+    async def _handler(request: web.Request) -> web.Response:
+        seen.append(request)
+        return web.Response(text="ok")
+
+    mw = token_auth.token_auth_middleware(internal_paths=INTERNAL, internal_secret=SECRET)
+    resp = await mw(_request({}), _handler)
+    assert resp.status == 200
+    assert seen[0]["app"] == "probe-app"
+    assert seen[0]["is_dashboard_user"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lookup_raises(monkeypatch: pytest.MonkeyPatch, sel_rows: list) -> None:
     _mode(monkeypatch, "log")
 
     def _broken(_request: object) -> bool:
         raise RuntimeError("process table unreadable")
 
-    monkeypatch.setattr(token_auth, "_caller_on_host", _broken)
+    monkeypatch.setattr(token_auth, "_caller_placement", _broken)
     with pytest.raises(RuntimeError):
         await token_auth.sessionless_internal_call_refused(
             _request({}), "/api/crons", capability_granted=False
         )
-    assert owner._log_lookups_in_flight == 0
 
 
 @pytest.mark.asyncio
@@ -512,3 +548,33 @@ class TestTheMode:
         from kiro_crew.config.sections_dashboard import DashboardConfig
 
         assert DashboardConfig().sessionless_internal_calls == "log"
+
+
+def test_an_unpublished_backend_child_is_placed_as_its_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backend still starting or stopping is named by its app, before any host check."""
+    from kiro_crew import member_memory_auth
+    from kiro_crew.apps import backend
+    from kiro_crew.dashboard import token_auth_sessionless
+
+    monkeypatch.setattr(member_memory_auth, "_request_peer_pid", lambda _r: UNALLOCATABLE_PID)
+    monkeypatch.setattr(
+        backend, "spawned_child_app", lambda pid: "booting" if pid == UNALLOCATABLE_PID else None
+    )
+    host_check = MagicMock(return_value=None)
+    monkeypatch.setattr(member_memory_auth, "local_owner_bootstrap_provenance", host_check)
+    assert token_auth_sessionless._caller_placement(MagicMock()) == "booting"
+    host_check.assert_not_called()
+
+
+def test_the_host_check_is_not_widened_by_backend_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A starting backend is named for attribution, but the host check still says no."""
+    from kiro_crew import member_memory_auth
+    from kiro_crew.apps import backend
+    from kiro_crew.dashboard import token_auth_sessionless
+
+    monkeypatch.setattr(member_memory_auth, "_request_peer_pid", lambda _r: UNALLOCATABLE_PID)
+    monkeypatch.setattr(backend, "spawned_child_app", lambda _pid: "booting")
+    monkeypatch.setattr(member_memory_auth, "local_owner_bootstrap_provenance", lambda _r: None)
+    assert token_auth_sessionless._caller_on_host(MagicMock()) is False

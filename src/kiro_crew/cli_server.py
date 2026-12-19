@@ -498,6 +498,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _ConnectedPeerVerdict,
         _existing_dashboard_socket,
         _GatewayPeerRefused,
+        _name_own_session,
         _owner_verified_secret_urlopen,
         _recorded_gateway_pid,
     )

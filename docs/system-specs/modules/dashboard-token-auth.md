@@ -1992,16 +1992,25 @@ byte-identical to the pre-token scheme. The senders are `mcp_core`'s own
 An internal-secret call that names no session (no `X-Session-Key`, or the UI's
 `dashboard:ui`) is attributed to the person: `derive_caller_app` answers `""`.
 That fits the callers that run on the host (the gateway's own calls, the CLI,
-the desktop app). Most Kiro Crew in-sandbox components name the session they act
-for; the ones that do not yet (the KAS Connection bridge's non-capability branch,
-some CLI commands from an agent shell) are what log mode surfaces. So
-`token_auth_sessionless.sessionless_internal_call_refused` checks the rest
-right after the internal grant and before the handler: a call that names no
-session, did not arrive on an agent-socket capability, and comes from a process
-`member_memory_auth.local_owner_bootstrap_provenance` cannot place on the host
-(the owner-token mint's evidence: the connection's peer pid over the unix socket
-or loopback TCP, then the Linux namespaces or the macOS sandbox state). Windows
-has no OS sandbox and is not checked. The blocking peer read runs on
+the desktop app). Kiro Crew's in-sandbox components name the session they act
+for: the KAS Connection bridge sends its launch session on both branches, and a
+CLI command sent through `cli_server_peer._owner_verified_secret_urlopen` adds
+the session its process resolves (`mcp_caller.resolve_own_identity`), so a
+command run from an agent shell acts for that session and one from the person's
+terminal is sent as built. `token_auth_sessionless.sessionless_internal_call_verdict`
+checks every call that names no session and did not arrive on an agent-socket
+capability, right after the internal grant and before the handler, with
+`member_memory_auth.local_owner_bootstrap_provenance` (the owner-token mint's
+evidence: the connection's peer pid over the unix socket or loopback TCP, matched
+against the app backends this gateway spawned, then the Linux namespaces or the
+macOS sandbox state). A call from an app backend is the app's in every mode: the
+middleware sets `request["app"]` to that app and `is_dashboard_user` to `False`,
+and `_enforce_app_scope` holds it to the scope an app token of that app gets,
+refusing a path outside it with the same 403 and `app_scope_check` row. It writes
+an `internal_auth.sessionless_caller` row with outcome `attributed_to_app`. A call
+the check does not place on the host and that is not an app backend is decided by
+the mode below. Windows has no OS sandbox: only the app-backend match applies
+there. The blocking peer read runs on
 `internal_caller_pool.internal_caller_executor` (`mc-callercheck`), as does the same check in
 `sandboxed_internal_caller`, never on the owner-token mint's
 `local_auth_executor`: over loopback TCP the read walks every process's
@@ -2011,16 +2020,12 @@ per-session token check) run on the same module's `peer_identity_executor`
 (`mc-peerid`), never on `subprocess_executor`, whose spawns and teardowns can hold
 every worker for minutes on a busy host.
 
-`dashboard.sessionless_internal_calls` decides the outcome. `"log"`, the default,
-admits the call and runs the host check on every such call, including repeated
-caller and path pairs, while fewer than `_MAX_LOG_LOOKUPS_IN_FLIGHT` checks are
-running. A log-mode call that arrives with that many in flight is admitted with
-no check: its verdict cannot change the response, so it does not wait. It is
-counted in `_SESSIONLESS_UNCHECKED` by caller and path, and writes an
-`internal_auth.sessionless_caller` row with outcome `unchecked` at most once per
-pair every `LOG_WINDOW_SECS`. The row with outcome `would_deny` is rate-limited
-the same way, in its own window: a pair not placed on the host writes at most one
-row every `LOG_WINDOW_SECS` (600 s). The caller in the row and its counter/timestamp
+`dashboard.sessionless_internal_calls` decides the outcome. The check runs on
+every such call in both modes, including repeated caller and path pairs and a
+burst: a call waits for its own verdict, because admitting it unchecked would take
+an app backend for the person. `"log"`, the default, admits a call not placed on
+the host; a pair not placed on the host writes at most one `would_deny` row every
+`LOG_WINDOW_SECS` (600 s). The caller in the row and its counter/timestamp
 bucket is `X-Internal-Caller` only when it belongs to `KNOWN_INTERNAL_CALLERS`;
 every other value, including a missing header, becomes `other`. `"enforce"` looks
 at every such call, refuses one not placed on the host with 403
@@ -2420,7 +2425,7 @@ already names where to sign in.
 | `?token=` refused, session cookie beside it authenticated instead | `dashboard.token_auth` | `query_token_rejected` | the link's refusal reason (`token expired`, `invalid signature`, `token superseded`, ...); the token itself is never logged. The request proceeds on the cookie, which grants nothing a cookie-only request would not: no exchange, no new cookie, and no `on_token_consumed` call, so a Slack challenge link refused this way opens no window. Written by the main flow and by both internal-path cookie branches (`_log_query_token_refused`); `_extract_and_validate_token` only returns the refusal reason, so each caller names the caller through `_audit_uid`, the verified peer login when a tailnet peer resolved, like the request's other rows. The request's own row follows it: `ok`, or `denied` when the cookie's peer pin does not match. The matching `gateway.log` line writes the decoded request path with `%r`, so a `%0D%0A` or `%E2%80%A8` in the link cannot start a second line. |
 | Internal-route request granted (loopback `X-Internal-Secret`, or an agent-socket capability) | `internal_auth`, `source=token_auth` | `granted` | request path; caller is the peer address (empty on a unix socket, the dashboard's or the agent socket), or the verified tailnet login; `error` is `agent socket capability` for an agent-socket grant. The grant branch writes no `dashboard.token_auth` row with caller `internal` beside it, because that row would carry no fact this one lacks. An agent-socket request also carries the agent-socket gate's own `dashboard.token_auth` `granted` row (caller `agent-ipc`), which the same middleware writes earlier. The internal arm's secret refusals (no secret configured, a wrong or empty secret, a delegated caller whose record is gone) each write both an `internal_auth` and a `dashboard.token_auth` `denied` row. |
 | Internal call that names no session, from a caller not placed on the host | `internal_auth.sessionless_caller`, `source=token_auth` | `would_deny` (log mode, at most one per caller and path per 600 s) / `denied` (enforce mode, every refusal) | request path; caller is `X-Internal-Caller` when in `KNOWN_INTERNAL_CALLERS`, otherwise `other` (including when absent). Enforce mode also writes a `dashboard.token_auth` `denied` row. |
-| Internal call that names no session, admitted in log mode with the host check skipped because every lookup slot was busy (any caller, on the host or not) | `internal_auth.sessionless_caller`, `source=token_auth` | `unchecked` (at most one per caller and path per 600 s) | request path; caller is `X-Internal-Caller` when in `KNOWN_INTERNAL_CALLERS`, otherwise `other` (including when absent). |
+| Internal call that names no session, from an app backend this gateway spawned | `internal_auth.sessionless_caller`, `source=token_auth` | `attributed_to_app` (every call, both modes) | request path; `error` is `names no session; app=<app>`; caller as above. A path outside the app's scope also writes the `app_scope_check` `denied` row. |
 | SPA shell served on cold-start nav | `dashboard.token_auth` | `shell_unauth` (no token) / `shell_unauth_invalid_token` (expired/forged token) | request path. **These replace `denied`/403 for non-API `GET`/`HEAD` navigations** — any volume-based scanning/brute-force alert keyed on `denied` or 403 counts for nav paths MUST also watch these two outcomes, or credential-less probing of a remote-exposed dashboard goes invisible. A forged token on a nav serves the secret-free shell but keeps the distinct `shell_unauth_invalid_token` signal (not `ok`). |
 
 ## Security Properties

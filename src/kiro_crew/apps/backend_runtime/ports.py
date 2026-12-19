@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 import time
+import weakref
 from typing import Any
 
 from kiro_crew import platform_compat
@@ -44,6 +46,37 @@ _PORT_PROBE_TIMEOUT = 0.15  # cheap loopback gate before the costly port->PID lo
 
 
 _allocated_ports: dict[str, int] = {}  # app_name -> port
+# Every backend child this gateway spawned, Popen -> app name, from the spawn until
+# the child exits. Weakly held, so a stopped backend's ``Popen`` (and its OS handle)
+# is released with its record and never kept alive here. Guarded by ``_lock``. It
+# answers only "which app's process is this" for a session-less internal call, so a
+# backend still starting or being stopped keeps its app's scope; it admits nothing,
+# and the owner-token mint never reads it (see ``spawned_backend_owner``).
+_spawned_children: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+# Held across a backend's spawn and its entry above, and by every lookup, so no
+# lookup can run between a child starting and its attribution being recorded.
+_spawn_attribution_lock = threading.Lock()
+
+
+def _prune_exited_children_locked() -> None:
+    """Drop children that have exited, releasing their handles. Caller holds ``_lock``."""
+    for proc in [p for p in _spawned_children if p.poll() is not None]:
+        del _spawned_children[proc]
+
+
+def _attributed_spawn(app_name: str, start: Any) -> Any:
+    """Run *start* (which spawns a backend child) and record the child for *app_name*.
+
+    The child is recorded before any attribution lookup can run, so a call it makes
+    while starting is already its app's. Exited children are pruned on each spawn,
+    so a restart releases the handles of the backends it replaced.
+    """
+    with _spawn_attribution_lock:
+        proc = start()
+        with _lock:
+            _prune_exited_children_locked()
+            _spawned_children[proc] = app_name
+    return proc
 
 
 class PortUnavailableError(RuntimeError):
@@ -358,6 +391,23 @@ def spawned_backend_owner(pid: int) -> str | None:
             for name, ap in _processes.items()
             if ap.proc is not None and ap.pid > 0 and ap.proc.poll() is None
         ]
+    for name, root in roots:
+        if _pid_is_self_or_descendant_of(pid, root):
+            return str(name)
+    return None
+
+
+def spawned_child_app(pid: int) -> str | None:
+    """The app whose backend child, spawned by this gateway and not yet exited, owns *pid*.
+
+    Wider than :func:`spawned_backend_owner`: it also answers for a child that is
+    still starting or is being stopped, so it is for attribution only and never for
+    admission. An unreaped child's pid cannot be recycled, so a live entry is a
+    process this gateway started.
+    """
+    with _spawn_attribution_lock, _lock:
+        _prune_exited_children_locked()
+        roots = [(name, proc.pid) for proc, name in _spawned_children.items() if proc.pid > 0]
     for name, root in roots:
         if _pid_is_self_or_descendant_of(pid, root):
             return str(name)

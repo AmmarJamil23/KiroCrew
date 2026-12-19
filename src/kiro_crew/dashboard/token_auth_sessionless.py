@@ -1,34 +1,36 @@
-"""Internal-secret calls that name no session, from a process inside the agent sandbox.
+"""Internal-secret calls that name no session: from the host, an app backend, or the sandbox.
 
 An ``X-Internal-Secret`` call that names no session is attributed to the person:
 ``token_auth_callers.derive_caller_app`` answers ``""`` and no per-session limit
 applies. That is right for the callers that run on the host -- the gateway's own
 calls, the CLI in the person's terminal, the desktop app -- and it is not the
-attribution a process inside the agent sandbox should get. Most of Kiro Crew's own
-in-sandbox components name the session they act for; the ones that do not yet (the
-KAS Connection bridge's non-capability branch, some ``kirocrew`` CLI commands run
-from an agent shell) are what log mode exists to surface before the default moves
-to refusing. A session-less call from a sandboxed process is the shape this module
-looks for.
+attribution two other kinds of caller should get:
 
-Whether the caller runs on the host is read from the kernel, with the evidence the
-local owner-token mint already uses (``member_memory_auth.local_owner_bootstrap_provenance``):
-the peer pid of the connection, over the unix socket or loopback TCP, and on Linux
-its namespaces, on macOS its sandbox state. Windows has no OS sandbox and is not
-checked.
+* an app backend this gateway spawned. It can read the secret, and it is the app's
+  code, not the person: the call is attributed to that app (``request["app"]``) and
+  held to the app's own scope, the one an app token gets, in every mode;
+* any other process the kernel does not place on the host, such as one inside the
+  agent sandbox. Most of Kiro Crew's own in-sandbox components name the session they
+  act for; log mode exists to surface the ones that do not before the default moves
+  to refusing.
 
-``dashboard.sessionless_internal_calls`` decides what happens to a caller the check
-does not place on the host:
+Where the caller runs is read from the kernel, with the evidence the local
+owner-token mint already uses (``member_memory_auth.local_owner_bootstrap_provenance``):
+the peer pid of the connection, over the unix socket or loopback TCP, matched against
+the app backends this gateway spawned, then on Linux its namespaces, on macOS its
+sandbox state. Windows has no OS sandbox: there only the app-backend match is made.
 
-* ``"log"`` (the default) admits the call. Every caller is checked while fewer than
-  :data:`_MAX_LOG_LOOKUPS_IN_FLIGHT` checks are running; a call that arrives with
-  that many in flight is admitted unchecked, because its verdict could not change
-  the response; it is counted in :data:`_SESSIONLESS_UNCHECKED` and writes an
-  ``unchecked`` row at most once per caller and path per window. A caller and path pair not placed on the host writes at most one
-  security-log row every :data:`LOG_WINDOW_SECS`, so the rows show which callers
-  would be refused;
-* ``"enforce"`` looks at every such call and refuses one not placed on the host with
-  403 ``session_required``.
+``dashboard.sessionless_internal_calls`` decides what happens to a caller that is
+neither on the host nor an app backend:
+
+* ``"log"`` (the default) admits the call. A caller and path pair not placed on the
+  host writes at most one security-log row every :data:`LOG_WINDOW_SECS`, so the rows
+  show which callers would be refused;
+* ``"enforce"`` refuses it with 403 ``session_required``.
+
+Every session-less call is checked, in both modes: an unchecked admission would take
+an app backend for the person. The lookup runs on :func:`internal_caller_executor`, so
+a burst waits for a worker rather than blocking the event loop.
 
 A host caller the kernel check cannot place is counted with the sandboxed ones: a
 gateway whose service unit gives it a private mount namespace, a CLI that reaches a
@@ -53,7 +55,7 @@ from aiohttp import web
 
 from kiro_crew.dashboard.origin import is_proxied_request
 from kiro_crew.dashboard.token_auth_callers import KNOWN_INTERNAL_CALLERS, live_dashboard_mode
-from kiro_crew.internal_caller_pool import MAX_INTERNAL_CALLER_WORKERS, internal_caller_executor
+from kiro_crew.internal_caller_pool import internal_caller_executor
 from kiro_crew.sel import sel as _sel_fn
 
 logger = logging.getLogger("kiro_crew.dashboard.token_auth")
@@ -73,17 +75,6 @@ _NO_SESSION_KEYS = frozenset({"", "dashboard:ui"})
 #: Host verdicts are never cached: a pid may be reused by a sandboxed process.
 _SESSIONLESS_COUNTS: Counter[tuple[str, str]] = Counter()
 _sessionless_log_last: dict[tuple[str, str], float] = {}
-
-#: Log-mode host checks running at once. Past this a log-mode call is admitted
-#: unchecked: on a host with thousands of processes one loopback TCP peer lookup
-#: walks every process's descriptors and can take seconds, and a request waiting
-#: for a verdict that cannot change its response is the only cost of waiting.
-_MAX_LOG_LOOKUPS_IN_FLIGHT = MAX_INTERNAL_CALLER_WORKERS
-_log_lookups_in_flight = 0
-#: Log-mode calls admitted without a host check, and their last ``unchecked`` row, per
-#: caller/path pair, bounded like the counts above.
-_SESSIONLESS_UNCHECKED: Counter[tuple[str, str]] = Counter()
-_sessionless_unchecked_last: dict[tuple[str, str], float] = {}
 
 
 def sessionless_internal_call_mode() -> str:
@@ -107,52 +98,56 @@ def _caller_on_host(request: web.Request) -> bool:
     return local_owner_bootstrap_provenance(request) is not None
 
 
-async def sessionless_internal_call_refused(
+def _caller_placement(request: web.Request) -> bool | str:
+    """Where the session-less check places the calling process.
+
+    The app's name for a backend child this gateway spawned, including one still
+    starting or being stopped; ``True`` for any other host process; ``False`` for a
+    process it does not place on the host. The name is for attribution only: the
+    host check other callers make is :func:`_caller_on_host`, which it does not widen.
+    """
+    from kiro_crew.member_memory_auth import _request_peer_pid, local_owner_bootstrap_provenance
+
+    pid = _request_peer_pid(request)
+    if isinstance(pid, int):
+        from kiro_crew.apps.backend import spawned_child_app
+
+        app = spawned_child_app(pid)
+        if app:
+            return app
+    provenance = local_owner_bootstrap_provenance(request)
+    if provenance is None:
+        return False
+    return provenance.app or True
+
+
+async def sessionless_internal_call_verdict(
     request: web.Request, path: str, *, capability_granted: bool, clock: Any = time.monotonic
-) -> bool:
-    """Whether to refuse this internal-secret call; logs it in ``"log"`` mode.
+) -> tuple[bool, str]:
+    """``(refuse, app)`` for this internal-secret call; logs it in ``"log"`` mode.
 
     Only a call that names no session is checked, and not one the agent socket
-    admitted on a capability (that binds a session of its own). ``False`` for every
-    other call, for a caller on the host, and on Windows.
-
-    The process-table lookup runs on :func:`internal_caller_executor`, not on the
-    owner-token mint's pool, so a burst of internal calls cannot starve the mint.
-    Every caller is checked, including a host caller whose pid may have been
-    reused, except a log-mode call that arrives while
-    :data:`_MAX_LOG_LOOKUPS_IN_FLIGHT` checks are running. Log-mode counts and
-    timestamps change only after a not-on-host verdict, in one synchronous block on
-    the dashboard event loop.
+    admitted on a capability (that binds a session of its own). *app* names the app
+    whose spawned backend made the call, so the caller holds the call to that app's
+    scope; it is ``""`` for every other caller. *refuse* is ``True`` only in
+    ``"enforce"`` mode, for a caller that is neither on the host nor an app backend.
     """
-    global _log_lookups_in_flight
-    if capability_granted or not _names_no_session(request) or not _platform_has_sandbox():
-        return False
-    enforce = sessionless_internal_call_mode() == "enforce"
+    if capability_granted or not _names_no_session(request):
+        return False, ""
     caller = request.headers.get("X-Internal-Caller", "")
     caller = caller if caller in KNOWN_INTERNAL_CALLERS else "other"
     loop = asyncio.get_running_loop()
-    if enforce:
-        on_host = await loop.run_in_executor(internal_caller_executor(), _caller_on_host, request)
-    else:
-        if _log_lookups_in_flight >= _MAX_LOG_LOOKUPS_IN_FLIGHT:
-            if _row_due(_SESSIONLESS_UNCHECKED, _sessionless_unchecked_last, (caller, path), clock):
-                _audit(
-                    request, caller, path, "unchecked", "names no session; host check skipped, busy"
-                )
-            return False
-        _log_lookups_in_flight += 1
-        try:
-            on_host = await loop.run_in_executor(
-                internal_caller_executor(), _caller_on_host, request
-            )
-        finally:
-            _log_lookups_in_flight -= 1
-    if on_host:
-        return False
+    placement = await loop.run_in_executor(internal_caller_executor(), _caller_placement, request)
+    if isinstance(placement, str) and placement:
+        _audit(request, caller, path, "attributed_to_app", f"names no session; app={placement}")
+        return False, placement
+    if placement or not _platform_has_sandbox():
+        return False, ""
+    enforce = sessionless_internal_call_mode() == "enforce"
     if not enforce and not _row_due(
         _SESSIONLESS_COUNTS, _sessionless_log_last, (caller, path), clock
     ):
-        return False
+        return False, ""
     _audit(
         request,
         caller,
@@ -160,7 +155,17 @@ async def sessionless_internal_call_refused(
         "denied" if enforce else "would_deny",
         "names no session; caller not verified as a host process",
     )
-    return enforce
+    return enforce, ""
+
+
+async def sessionless_internal_call_refused(
+    request: web.Request, path: str, *, capability_granted: bool, clock: Any = time.monotonic
+) -> bool:
+    """The *refuse* half of :func:`sessionless_internal_call_verdict`."""
+    refuse, _app = await sessionless_internal_call_verdict(
+        request, path, capability_granted=capability_granted, clock=clock
+    )
+    return refuse
 
 
 def _row_due(
