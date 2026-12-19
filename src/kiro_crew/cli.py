@@ -246,7 +246,9 @@ def _ensure_node(proj_dir: str = "") -> bool:
     if not script:
         return _node_ok()
     try:
-        result = subprocess.run(
+        # In the caller's process group, so a Ctrl-C or hang-up still reaches the
+        # script; a timeout also ends what it started (an install, a hung probe).
+        result = platform_compat.run_stopping_own_tree_on_timeout(
             ["bash", str(script)],
             timeout=120,
             capture_output=False,
@@ -268,7 +270,8 @@ def _node_ok() -> bool:
     if not node:
         return False
     try:
-        node_ver = subprocess.run(
+        # A timeout also ends what a shim started, not only the shim.
+        node_ver = platform_compat.run_stopping_own_tree_on_timeout(
             # The RESOLVED path, not the bare name: ``shutil.which`` can answer a
             # ``node.CMD`` shim on Windows (nvm-windows, volta, corepack), while
             # ``CreateProcess`` extends a bare name with ``.exe`` only and would

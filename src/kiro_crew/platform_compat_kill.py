@@ -750,6 +750,34 @@ def stdlib_run_killing_tree_on_timeout(
     return subprocess.CompletedProcess(proc.args, retcode, stdout, stderr)
 
 
+def run_stopping_own_tree_on_timeout(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` for a child kept in the caller's process group; a timeout ends its tree.
+
+    :func:`run_killing_tree_on_timeout` ends a POSIX tree only for a child in a
+    session of its own, and that session cuts the child off from what reaches the
+    caller's group: a terminal's Ctrl-C and hang-up, and launchd ending the job's
+    group. Here the child stays in the caller's group, so those reach it as they
+    reach a ``subprocess.run`` child. On POSIX a timeout, or any other interruption
+    of the wait, stops the child and the descendants it has at that moment by pid
+    (:func:`terminate_popen_tree_pinned`), never a group, then re-raises; the
+    output of a timed-out child is not collected. ``capture_output`` is taken;
+    ``input`` and ``check`` are not. On Windows, and while ``subprocess.run`` is a
+    stand-in, it is :func:`run_killing_tree_on_timeout`.
+    """
+    if not IS_POSIX or subprocess.run is not _STDLIB_RUN:
+        return run_killing_tree_on_timeout(args, **kwargs)
+    timeout = kwargs.pop("timeout", None)
+    if kwargs.pop("capture_output", False):
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    with subprocess.Popen(args, **kwargs) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            terminate_popen_tree_pinned(proc)
+            raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
 async def kill_and_reap(proc: asyncio.subprocess.Process, *, timeout: float | None = None) -> None:
     """Kill *proc* AND its descendants, then wait for it under a bound.
 
