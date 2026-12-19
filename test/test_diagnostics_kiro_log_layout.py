@@ -10,14 +10,26 @@ pickers are pure path logic, so every case runs on every OS.
 from __future__ import annotations
 
 import os
+import shutil
+import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from conftest import make_dir_link
-from kiro_crew import agent_scratch, diagnostics, platform_compat, release_channel
-from kiro_crew.config.paths import kiro_home
+from kiro_crew import (
+    agent_scratch,
+    diagnostics,
+    diagnostics_kiro_home_logs,
+    platform_compat,
+    release_channel,
+)
+from kiro_crew.acp.runtime import AcpRuntime
+from kiro_crew.config.paths import config_dir, kiro_home
+from kiro_crew.testing.ids import unallocatable_pids
 
 _NESTED = ("kiro-log", "logs")
 _FOLDER = "20261114T000000000-1234"
@@ -258,3 +270,107 @@ def test_the_refused_chat_log_override_is_the_one_the_picker_skips(tmp_path, mon
     monkeypatch.setenv("KIRO_CHAT_LOG_FILE", str(ordinary))
     assert diagnostics.refused_chat_log_override() is None
     assert diagnostics._kiro_cli_chat_log() == ordinary
+
+
+async def _exit_observed(
+    monkeypatch, tmp_path: Path, root: int, child: int | None = None, spawned_ago: float = 60
+) -> None:
+    """Run the observed-exit path of a runtime spawned *spawned_ago* seconds ago whose root exited.
+
+    *child* is a recorded descendant, as the engine is under the Linux sandbox launcher.
+    The tree drain and the registry untrack after it stay off the host: the pid is
+    reported live, which ends the path once the exit is confirmed.
+    """
+    monkeypatch.setattr(platform_compat, "terminate_windows_asyncio_tree", AsyncMock())
+    monkeypatch.setattr(platform_compat, "pid_exists", lambda p: True)
+    rt = AcpRuntime(work_dir=str(tmp_path))
+    rt._process = SimpleNamespace(pid=root, returncode=0, wait=AsyncMock(return_value=0))
+    rt._pid = root
+    rt._spawn_wall = time.time() - spawned_ago
+    if child is not None:
+        rt._child_pids = {child: ("start-id", "node")}
+    await rt._retire_tracking_after_exit()
+
+
+@pytest.mark.asyncio
+async def test_an_exited_runtimes_mcp_log_outlives_its_folder(tmp_path, monkeypatch):
+    """The report: the engine deletes an exited runtime's folder, and the kept copy is read.
+
+    The folder is named for the runtime's descendant, not its root, and was last written
+    25 hours ago by a runtime spawned 30 hours ago: the copy's day counts from the exit.
+    An older folder whose process had the same number before this runtime spawned is not kept.
+    """
+    _windows_env(monkeypatch, tmp_path / "temp")
+    _isolate_bundle(monkeypatch, tmp_path / "home")
+    root, child = unallocatable_pids(2)
+    folder, stale = f"20261114T000000000-{child}", f"20261113T000000000-{child}"
+    now = int(time.time())
+    _home_log(folder, "mcp.log", "marker C\n", now - 25 * 3600)
+    _home_log(folder, "kiro.log", "PRIVATEagentlog\n", now - 25 * 3600)
+    _home_log(stale, "mcp.log", "STALEmarker\n", now - 31 * 3600)
+    await _exit_observed(monkeypatch, tmp_path, root, child=child, spawned_ago=30 * 3600)
+    assert diagnostics.read_kiro_cli_logs().count(f"=== {folder}/mcp.log") == 1
+
+    for name in (folder, stale):
+        shutil.rmtree(kiro_home() / "logs" / name)
+    out = diagnostics.read_kiro_cli_logs()
+    assert f"=== {folder}/mcp.log" in out and "marker C" in out
+    assert "STALEmarker" not in out
+    r = diagnostics.collect_bundle(output_dir=tmp_path / "out")
+    with zipfile.ZipFile(r.zip_path) as z:
+        assert "marker C" in z.read(f"kiro-cli-mcp/{folder}.log").decode()
+        blob = b"".join(z.read(n) for n in z.namelist())
+        assert b"PRIVATEagentlog" not in blob and b"STALEmarker" not in blob
+
+
+@pytest.mark.asyncio
+async def test_kept_copies_are_swept_by_age_then_by_size(tmp_path, monkeypatch):
+    _windows_env(monkeypatch, tmp_path / "temp")
+    monkeypatch.setattr(diagnostics_kiro_home_logs, "KEEP_MAX_BYTES", 25, raising=False)
+    (root,) = unallocatable_pids(1)
+    now = int(time.time())
+    kept = config_dir() / "logs" / "exited-runtimes"
+    for name, age in (("f-1", 25 * 3600), ("f-2", 300), ("f-3", 200)):
+        log = _write(kept / name / "mcp.log", "x" * 10 + "\n")
+        os.utime(log, (now - age, now - age))
+    _home_log(f"f-{root}", "mcp.log", "y" * 10 + "\n", now)
+
+    await _exit_observed(monkeypatch, tmp_path, root)
+
+    # Newest first, 11 bytes each: f-2 would pass 25 bytes, and f-1 is past a day.
+    assert sorted(p.name for p in kept.iterdir()) == ["f-3", f"f-{root}"]
+
+
+def test_an_expired_copy_is_not_read_before_the_next_sweep(tmp_path, monkeypatch):
+    """The sweep runs only at a runtime exit, so a copy past a day stays on disk until one;
+    neither reader returns it meanwhile."""
+    _windows_env(monkeypatch, tmp_path / "temp")
+    _isolate_bundle(monkeypatch, tmp_path / "home")
+    now = int(time.time())
+    kept = config_dir() / "logs" / "exited-runtimes"
+    for name, age in (("f-old", 25 * 3600), ("f-new", 60)):
+        log = _write(kept / name / "mcp.log", f"{name} marker\n")
+        os.utime(log, (now - age, now - age))
+
+    out = diagnostics.read_kiro_cli_logs()
+    assert "f-new marker" in out and "f-old marker" not in out
+    r = diagnostics.collect_bundle(output_dir=tmp_path / "out")
+    with zipfile.ZipFile(r.zip_path) as z:
+        names = z.namelist()
+    assert "kiro-cli-mcp/f-new.log" in names and "kiro-cli-mcp/f-old.log" not in names
+
+
+@pytest.mark.asyncio
+async def test_a_linked_copy_root_is_never_written_into(tmp_path, monkeypatch):
+    _windows_env(monkeypatch, tmp_path / "temp")
+    (root,) = unallocatable_pids(1)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    kept = config_dir() / "logs" / "exited-runtimes"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    make_dir_link(kept, elsewhere)
+    _home_log(f"f-{root}", "mcp.log", "z\n", int(time.time()))
+
+    await _exit_observed(monkeypatch, tmp_path, root)
+
+    assert list(elsewhere.iterdir()) == []

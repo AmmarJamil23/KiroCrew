@@ -191,6 +191,7 @@ DECLARED_SITES = frozenset(
         ("dashboard/theme_validate.py", "_check_theme_dir"),
         ("deploy/__init__.py", "_register_core_skills"),
         ("diagnostics.py", "_usable_dir"),
+        ("diagnostics_kiro_home_logs.py", "keep_exited"),
         ("embeddings_model.py", "_model_file_stamp_unaliased"),
         ("feature_videos_cache.py", "_remove_release_held"),
         ("frontend.py", "_discard_path"),

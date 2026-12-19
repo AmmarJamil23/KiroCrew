@@ -19,7 +19,7 @@ Instance fields written: ``_agent``, ``_agent_capabilities``, ``_agent_version``
 ``_pid``, ``_private_state_dir``, ``_process``, ``_process_instance``,
 ``_process_tree_confirmed_dead``, ``_prompt_capabilities``, ``_reader_task``, ``_sandbox_cleanup``, ``_scope_unit``,
 ``_skill_projection_generation``, ``_spawn_agent_env``, ``_spawn_monotonic``,
-``_spawn_skill_projection``, ``_spawn_spec``, ``_kas_telemetry_sent``, ``_spawn_start_token``, ``_start_time``, ``_stderr_task``,
+``_spawn_skill_projection``, ``_spawn_wall``, ``_spawn_spec``, ``_kas_telemetry_sent``, ``_spawn_start_token``, ``_start_time``, ``_stderr_task``,
 ``_tool_search_wire``, ``defers_mcp_tools``.
 
 ``_with_mcp_sign_in_storage`` (a plain function handed the runtime) also writes
@@ -44,7 +44,13 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, TypeVar
 
-from kiro_crew import agent_scratch, build_reuse, member_essential_context, platform_compat
+from kiro_crew import (
+    agent_scratch,
+    build_reuse,
+    diagnostics_kiro_home_logs,
+    member_essential_context,
+    platform_compat,
+)
 from kiro_crew.acp import (
     kas_approve_for_me,
     kas_background_jobs,
@@ -1039,6 +1045,7 @@ async def _spawn_admitted(self: AcpRuntime) -> None:
             )
         )
         self._spawn_monotonic = time.monotonic()
+        self._spawn_wall = time.time()
         self._last_activity = time.monotonic()
         for owned in (self._scratch_dir, private_state_dir):
             if owned is None:
@@ -1372,6 +1379,11 @@ async def _failed_start_cleanup(self: AcpRuntime) -> None:
         logger.debug("AcpRuntime: cleanup kill after failed spawn/handshake failed", exc_info=True)
     if escapees:
         await self._kill_failed_start_escapees(escapees)
+        # The kill saw only the root: under the sandbox launcher the engine whose folder
+        # holds the failed start's log is one of these.
+        await diagnostics_kiro_home_logs.keep_exited_off_loop(
+            escapees, getattr(self, "_spawn_wall", None)
+        )
 
 
 async def _record_tree_before_failed_start_kill(self: AcpRuntime) -> dict[int, ChildRecord]:

@@ -12,37 +12,63 @@ covers them unchanged. Only ``mcp.log`` is taken; nothing else a folder holds
 so :func:`folder_of` gives each one its folder's name to be labelled by. Its lines are
 JSON events, and :func:`json_event_timestamp` reads the timestamp that makes one a log
 record.
+
+Each start of the engine deletes all but its newest few folders, so a runtime's own
+folder is gone a few hours after the runtime exits. :func:`keep_exited` copies that
+folder's ``mcp.log`` under the data home's ``logs/`` when the runtime's exit is seen,
+and :func:`protocol_logs` reads those copies after the live folders.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import logging
+import time
+from collections.abc import Collection
 from pathlib import Path
 
-from kiro_crew.config.paths import kiro_home
+from kiro_crew import platform_compat
+from kiro_crew.config.paths import config_dir, kiro_home
+
+logger = logging.getLogger(__name__)
 
 #: How many per-process folders are read, newest first: the last few processes
 #: are the ones a failure report is about, and the tool's response budget is
-#: divided among its sources.
+#: divided among its sources. The kept copies are counted apart from the live folders.
 MAX_FOLDERS = 3
+
+#: A kept copy is swept once its log is older than this, or once the newer copies
+#: already hold :data:`KEEP_MAX_BYTES`; each copy holds at most the newest
+#: :data:`KEEP_LOG_BYTES` of its log.
+KEEP_SECS = 24 * 3600
+KEEP_MAX_BYTES = 4 * 1024 * 1024
+KEEP_LOG_BYTES = 1024 * 1024
+
+#: FAT stores an mtime to 2 s and HFS+ to 1 s, so a log written just after the
+#: spawn can read as written before it.
+MTIME_SLACK_SECS = 2.0
 
 
 def _root() -> Path:
     return kiro_home() / "logs"
 
 
-def protocol_logs() -> list[Path]:
-    """The non-empty ``mcp.log`` of the :data:`MAX_FOLDERS` newest folders.
+def _kept_root() -> Path:
+    return config_dir() / "logs" / "exited-runtimes"
 
-    A folder counts only when it holds one, and the newest is the one whose
-    ``mcp.log`` was written last. The root and each folder must pass
-    ``diagnostics._usable_dir`` and each log ``diagnostics._usable_log``, so a
-    linked (symlink or junction) root, folder or log is never followed.
+
+def _newest(root: Path) -> list[tuple[float, str, Path]]:
+    """Each folder of *root* holding a non-empty ``mcp.log``, newest log first.
+
+    The root and each folder must pass ``diagnostics._usable_dir`` and each log
+    ``diagnostics._usable_log``, so a linked (symlink or junction) root, folder or log
+    is never followed.
     """
     # Imported here: diagnostics imports this module, and the guards stay one definition.
     from kiro_crew.diagnostics import _usable_dir, _usable_log
 
-    root = _root()
     try:
         # Inside the try: on Python 3.12 `is_dir()` raises for an unsearchable Kiro home.
         if not _usable_dir(root):
@@ -59,7 +85,92 @@ def protocol_logs() -> list[Path]:
         except OSError:
             continue
     found.sort(reverse=True)
-    return [log for _, _, log in found[:MAX_FOLDERS]]
+    return found
+
+
+def protocol_logs(*, every_kept: bool = False) -> list[Path]:
+    """The non-empty ``mcp.log`` of the :data:`MAX_FOLDERS` newest folders, then the kept copies.
+
+    A folder counts only when it holds one, and the newest is the one whose
+    ``mcp.log`` was written last. A kept copy follows, newest first, unless its
+    folder is one of those already listed or it is past :data:`KEEP_SECS` (the sweep
+    runs only at a runtime exit); the :data:`MAX_FOLDERS` newest are taken, or all of
+    them with *every_kept* (the bundle, which the size cap bounds).
+    """
+    live = _newest(_root())[:MAX_FOLDERS]
+    listed = {name for _, name, _ in live}
+    now = time.time()
+    kept = [
+        log
+        for mtime, name, log in _newest(_kept_root())
+        if name not in listed and now - mtime <= KEEP_SECS
+    ]
+    return [log for _, _, log in live] + (kept if every_kept else kept[:MAX_FOLDERS])
+
+
+def keep_exited(pids: Collection[int], since: float) -> None:
+    """Copy the ``mcp.log`` of each folder an exited runtime's processes wrote, then sweep.
+
+    A folder is taken when its name ends in ``-<pid>`` for one of *pids*, the runtime's
+    root and its recorded descendants (which of them writes the folder depends on the
+    harness and the sandbox), and its log was written at or after *since*, the
+    runtime's spawn, so a folder an older process with a reused number left is not.
+    The copy keeps the folder's name, under the same link guards :func:`protocol_logs`
+    reads through, and its age counts from now. Copies are dropped past
+    :data:`KEEP_SECS`, then oldest first once the newer ones hold :data:`KEEP_MAX_BYTES`.
+    Blocking file work: callers on the event loop use :func:`keep_exited_off_loop`.
+    """
+    from kiro_crew.atomic_write import atomic_write
+    from kiro_crew.diagnostics import _read_log_tail, _usable_dir
+
+    kept_root = _kept_root()
+    for mtime, name, log in _newest(_root()):
+        owner = name.rpartition("-")[2]
+        if mtime < since or not (owner.isascii() and owner.isdigit()) or int(owner) not in pids:
+            continue
+        dest = kept_root / name
+        made = False
+        try:
+            text = _read_log_tail(log, KEEP_LOG_BYTES)
+            if text:
+                # Checked before anything is made: a linked root is never followed or written into.
+                if platform_compat.is_link_or_junction(kept_root):
+                    continue
+                kept_root.mkdir(parents=True, exist_ok=True)
+                if not _usable_dir(kept_root):
+                    continue
+                with contextlib.suppress(FileExistsError):
+                    dest.mkdir()
+                    made = True
+                if _usable_dir(dest):
+                    atomic_write(dest / "mcp.log", text, newline="")
+        except OSError:
+            # Only the empty folder this attempt made goes: the sweep below never reaches one.
+            if made:
+                with contextlib.suppress(OSError):
+                    dest.rmdir()
+    total = 0
+    now = time.time()
+    for mtime, _, kept in _newest(kept_root):
+        with contextlib.suppress(OSError):
+            total += kept.stat().st_size
+            if now - mtime > KEEP_SECS or total > KEEP_MAX_BYTES:
+                kept.unlink()
+                kept.parent.rmdir()
+
+
+async def keep_exited_off_loop(pids: Collection[int], spawned_at: float | None) -> None:
+    """:func:`keep_exited` on a worker thread; a failure is logged at debug, never raised.
+
+    *spawned_at* is the runtime's spawn on the ``time.time()`` clock, or None when
+    unknown, which bounds nothing. It is moved back :data:`MTIME_SLACK_SECS` for file
+    systems that store a coarse mtime.
+    """
+    since = 0.0 if spawned_at is None else spawned_at - MTIME_SLACK_SECS
+    try:
+        await asyncio.to_thread(keep_exited, frozenset(pids), since)
+    except Exception:
+        logger.debug("keeping the mcp.log of exited runtime %s failed", sorted(pids), exc_info=True)
 
 
 def json_event_timestamp(line: str) -> str | None:
@@ -87,4 +198,4 @@ def json_event_timestamp(line: str) -> str | None:
 
 def folder_of(log: Path) -> str | None:
     """The folder name of a log :func:`protocol_logs` returned; None for any other log."""
-    return log.parent.name if log.parent.parent == _root() else None
+    return log.parent.name if log.parent.parent in (_root(), _kept_root()) else None

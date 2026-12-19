@@ -15,7 +15,7 @@ Instance fields written: ``_bound_workspace_fd``, ``_child_pids``, ``_descendant
 Instance fields read: ``_KILL_TREE_WAIT_SECS``, ``_close_remote_workspace``, ``_descendant_scan_lock``,
 ``_exit_watch_task``, ``_native_skill_projection``, ``_pid``, ``_reader_task``,
 ``_rescan_descendants_later``, ``_spawn_skill_projection``, ``_spawn_start_token``,
-``_start_time``, ``_stderr_task``, ``_work_dir``, ``wait_tree_recorded``.
+``_spawn_wall``, ``_start_time``, ``_stderr_task``, ``_work_dir``, ``wait_tree_recorded``.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import functools
 import logging
 from typing import TYPE_CHECKING, Awaitable, Callable
 
-from kiro_crew import agent_scratch, platform_compat
+from kiro_crew import agent_scratch, diagnostics_kiro_home_logs, platform_compat
 from kiro_crew.acp import runtime_process_tree
 from kiro_crew.acp.runtime_process_tree import ChildRecord, _capture_child_records, _get_child_pids
 from kiro_crew.executors import subprocess_executor
@@ -701,6 +701,10 @@ async def kill(self: AcpRuntime, *, expected: bool = False, reason: str = "") ->
         # before it sends, not killed mid-turn. `_kill_inner`'s own call then returns.
         self._mark_dead(f"killed ({reason})" if reason else "killed", expected=expected)
         process = self._process
+        # Read before the kill clears the record: a descendant can be what names the log folder.
+        log_owners = (
+            {process.pid, *getattr(self, "_child_pids", {})} if process is not None else set()
+        )
         await kill_ending_session_leftovers(
             process.pid if process is not None and process.returncode is None else None,
             getattr(self, "_start_time", None),
@@ -731,6 +735,11 @@ async def kill(self: AcpRuntime, *, expected: bool = False, reason: str = "") ->
             except Exception:
                 logger.debug("private-state reclaim at kill failed", exc_info=True)
             self._private_state_dir = None
+        if log_owners:
+            # Before the engine's next start can delete the runtime's own log folder.
+            await diagnostics_kiro_home_logs.keep_exited_off_loop(
+                log_owners, getattr(self, "_spawn_wall", None)
+            )
     finally:
         self._discard_sandbox_cleanup()
         await self._discard_bound_workspace()

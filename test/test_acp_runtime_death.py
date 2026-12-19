@@ -278,6 +278,78 @@ async def test_deliberate_kill_logs_info_and_still_fails_pending_futures(caplog,
 
 
 @pytest.mark.asyncio
+async def test_a_kill_keeps_the_roots_mcp_log(tmp_path, monkeypatch):
+    """A recycle's kill keeps the root's ``mcp.log`` for after the engine deletes its folder."""
+    from kiro_crew.config.paths import config_dir
+
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
+    rt, _, proc = _make_runtime()
+    _neuter_kill_side_effects(monkeypatch, proc)
+    log = tmp_path / "kiro-home" / "logs" / f"20261219T000000000-{proc.pid}" / "mcp.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("marker K\n", encoding="utf-8")
+
+    await rt.kill(expected=True)
+
+    kept = config_dir() / "logs" / "exited-runtimes" / log.parent.name / "mcp.log"
+    assert kept.is_file() and kept.read_text(encoding="utf-8") == "marker K\n"
+
+
+@pytest.mark.asyncio
+async def test_a_kill_keeps_the_mcp_log_of_a_recorded_descendant(tmp_path, monkeypatch):
+    """Under the Linux sandbox launcher the folder is named for the engine, a recorded
+    descendant that the kill's own teardown drops from the record."""
+    from kiro_crew.config.paths import config_dir
+    from kiro_crew.testing.ids import unallocatable_pids
+
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
+    rt, _, proc = _make_runtime()
+    _neuter_kill_side_effects(monkeypatch, proc)
+    (child,) = unallocatable_pids(1)
+    rt._child_pids = {child: ("start-id", "kiro-cli")}
+
+    async def _teardown(**_kw):
+        # What `_kill_inner` does to the record; no signal is sent.
+        rt._child_pids = {}
+
+    monkeypatch.setattr(rt, "_kill_inner", _teardown)
+    log = tmp_path / "kiro-home" / "logs" / f"20261219T000000000-{child}" / "mcp.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("marker D\n", encoding="utf-8")
+
+    await rt.kill(expected=True)
+
+    kept = config_dir() / "logs" / "exited-runtimes" / log.parent.name / "mcp.log"
+    assert kept.is_file() and kept.read_text(encoding="utf-8") == "marker D\n"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_starts_teardown_keeps_the_mcp_log_of_its_escapees(tmp_path, monkeypatch):
+    """A failed start hands its recorded tree to the escapee reap, not to the kill, so the
+    engine below the sandbox launcher is kept from that record."""
+    from kiro_crew.config.paths import config_dir
+    from kiro_crew.testing.ids import unallocatable_pids
+
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
+    rt, _, _ = _make_runtime()
+    (engine,) = unallocatable_pids(1)
+    tree = {engine: ("start-id", "node")}
+    monkeypatch.setattr(rt, "settle_stderr", AsyncMock())
+    monkeypatch.setattr(rt, "_record_tree_before_failed_start_kill", AsyncMock(return_value=tree))
+    # No signal is sent: the kill and the escapee reap are stand-ins.
+    monkeypatch.setattr(rt, "kill", AsyncMock())
+    monkeypatch.setattr(rt, "_kill_failed_start_escapees", AsyncMock())
+    log = tmp_path / "kiro-home" / "logs" / f"20261219T000000000-{engine}" / "mcp.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("marker F\n", encoding="utf-8")
+
+    await rt._failed_start_cleanup()
+
+    kept = config_dir() / "logs" / "exited-runtimes" / log.parent.name / "mcp.log"
+    assert kept.is_file() and kept.read_text(encoding="utf-8") == "marker F\n"
+
+
+@pytest.mark.asyncio
 async def test_kill_default_is_unexpected_and_warns(caplog, monkeypatch):
     """A bare kill() keeps the WARNING: the default is fail-safe so every
     cleanup kill on a failure path — initialize()'s failed-spawn cleanup, a

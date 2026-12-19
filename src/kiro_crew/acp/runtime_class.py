@@ -597,6 +597,9 @@ class AcpRuntime:
         self._spawn_start_token: str | None = None
         self._start_time: str | None = None
         self._spawn_monotonic: float | None = None
+        # Wall-clock spawn time: log-file mtimes are compared with it, and the
+        # monotonic clock stops while the machine sleeps.
+        self._spawn_wall: float | None = None
         # pid -> (start_id, basename): the record shape session_pid verifies a
         # descendant's identity against before it signals one, so a recycled pid
         # is skipped. Written by _snapshot_descendants at spawn and on every

@@ -506,9 +506,9 @@ def _kiro_cli_chat_log() -> Path | None:
     return None
 
 
-def _kiro_cli_extra_logs() -> list[Path]:
+def _kiro_cli_extra_logs(*, every_kept: bool = False) -> list[Path]:
     # kiro-cli 3.x's per-process logs go after the kiro-log ones; readers name them by folder.
-    home_logs = diagnostics_kiro_home_logs.protocol_logs()
+    home_logs = diagnostics_kiro_home_logs.protocol_logs(every_kept=every_kept)
     out: list[Path] = []
     for base in _kiro_log_dirs():
         for level in _kiro_log_levels(base):
@@ -1566,7 +1566,7 @@ def collect_bundle(
         for log in _scratch_kiro_chat_logs():
             # Named for its scratch dir: every per-process log is `kiro-chat.log`.
             text_sources.append((f"kiro-chat/{_scratch_log_dir_name(log)}.log", log, True))
-        for extra in _kiro_cli_extra_logs():
+        for extra in _kiro_cli_extra_logs(every_kept=True):
             # Named for its folder, like the scratch chat logs above, when it has one.
             folder = diagnostics_kiro_home_logs.folder_of(extra)
             member = f"kiro-cli-{extra.stem}/{folder}.log" if folder else f"kiro-cli-{extra.name}"
