@@ -288,6 +288,81 @@ def _npm_windows_shim_target(shim: str, bin_name: str, package_target: Path) -> 
     return str(target) if target.is_file() else None
 
 
+def _npm_windows_shim_argv(
+    shim: str, bin_name: str, package_entry: Path, search_path: str
+) -> list[str] | None:
+    """The argv that runs what an npm Windows ``.cmd`` shim launches, without the shim.
+
+    ``None`` off Windows and when *shim* is not a ``.cmd``/``.bat`` npm wrote for
+    *bin_name* (:func:`_npm_windows_shim_target`). Otherwise a ``.exe`` target runs as
+    it is, and a script target runs under the ``node.exe`` beside the shim, as the
+    shim itself would pick, else the ``node.exe`` Crew's own PATH lookup finds
+    (*search_path*), made absolute, never a ``node.cmd``; ``[]`` when there is none.
+    Every path returned is absolute. Blocking (stats files).
+    """
+    if not platform_compat.IS_WINDOWS or Path(shim).suffix.casefold() not in (".cmd", ".bat"):
+        return None
+    target = _npm_windows_shim_target(shim, bin_name, package_entry)
+    if target is None:
+        return None
+    resolved = str(Path(target).resolve())
+    if Path(resolved).suffix.casefold() == ".exe":
+        return [resolved]
+    beside = Path(shim).parent / "node.exe"
+    node = str(beside) if beside.is_file() else shutil.which("node.exe", path=search_path)
+    return [os.path.abspath(node), resolved] if node else []
+
+
+class AcpNodeMissing(AcpError):  # noqa: N818
+    """An npm-installed harness's entry is a Node script and no node.exe was found.
+
+    Non-retryable: a respawn finds the same missing Node, so ``ensure_ready`` refuses
+    once. ``transient`` is fixed False, and the message is Crew's own wording.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, transient=False, user_worded=True)
+
+
+def self_served_command(backend: str, binary: str) -> list[str]:
+    """The argv prefix that runs *backend*'s resolved *binary* without its npm ``.cmd`` shim.
+
+    On Windows ``npm i -g`` installs the harness as a ``.cmd`` shim, and
+    ``CreateProcess`` starts a ``.cmd`` through ``cmd.exe``. ``cmd.exe`` cannot keep a
+    UNC working directory: it runs in ``%SystemRoot%`` instead, so a config read-back
+    started there resolves no project layer for a mapped-drive project. For a row with
+    ``npm_bin_entries``, such a shim becomes the file it launches
+    (:func:`_npm_windows_shim_argv`).
+
+    ``[binary]`` off Windows and for anything that is not such a shim. A script entry
+    with no node.exe found raises :class:`AcpNodeMissing` instead of starting the shim. Blocking
+    (stats files); callers run it off the loop.
+    """
+    # Function-local: this module binds no ``augmented_path`` of its own, so the
+    # ladders' reads of the client's one stay the only ones.
+    from kiro_crew.env import augmented_path
+
+    launch = launch_for(backend)
+    search_path = augmented_path(os.environ.get("PATH", ""))
+    for entry in launch.npm_bin_entries:
+        argv = _npm_windows_shim_argv(binary, launch.binary, Path(entry), search_path)
+        if argv == []:
+            # The chat gets the remedy; the paths, which can name the user, go to the log.
+            logger.warning(
+                "%s at %s runs a Node script, but no node.exe was found (%s)",
+                launch.binary,
+                binary,
+                describe_search_path(search_path),
+            )
+            raise AcpNodeMissing(
+                f"{launch.binary} needs Node.js, but no node.exe was found. Install "
+                "Node.js, then start a new chat."
+            )
+        if argv is not None:
+            return argv
+    return [binary]
+
+
 #: Sentinel for "not yet resolved": every host's cached resolution starts here, and the
 #: install probe compares a cache against this one object by identity.
 _UNRESOLVED: object = object()
@@ -616,7 +691,9 @@ def _resolve_self_served_bin(backend: str) -> tuple[str | None, str]:
     while the gateway runs resolves on the next probe. No ``node_modules`` rung and no
     node resolution, because every harness this serves is a binary that speaks ACP
     itself rather than a Node entry script -- which is exactly what membership in
-    ``ACP_BACKEND_LAUNCH`` asserts.
+    ``ACP_BACKEND_LAUNCH`` asserts. The one exception is after this ladder: on Windows
+    an npm ``.cmd`` shim it finds may be started as the file it launches, a Node
+    script among them (:func:`self_served_command`).
 
     The binary name and the override variable come from that record, so a harness is
     resolved by its row rather than by a function of its own.
