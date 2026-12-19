@@ -14,9 +14,14 @@ sent as its bare url runs here instead, on a KAS engine process of its own:
 2. The session reports the server. Connected means the vault already holds a
    working sign-in, or the server needs none: the row is ``granted``.
 3. A server that needs authorization is sent ``_kiro/mcp/resetServer`` with
-   ``startOAuth``. Its consent URL arrives as ``_kiro/openExternalUrl`` and runs
-   the discovery step and credential gate a kiro-cli URL runs before the row
-   shows it.
+   ``startOAuth``, and so is one whose saved tokens failed. Saved tokens whose
+   server reports no state within ``_SAVED_SIGN_IN_SETTLE_SECONDS`` are removed
+   from the vault first and the engine started again without them, because its
+   sign-in would wait on the connect that may still be refreshing them, even
+   when that connect would have succeeded later; a row cancelled or replaced by
+   then keeps them, and its flow ends. The consent URL arrives as
+   ``_kiro/openExternalUrl`` and runs the discovery step and credential gate a
+   kiro-cli URL runs before the row shows it.
 4. The process is held while the user consents: the engine's callback listener
    and its PKCE verifier live in it. The row turns ``granted`` once the vault holds
    the server's ``tokens`` entry from this sign-in, and ``expired`` when the engine
@@ -61,6 +66,10 @@ _SETTLE_SECONDS = 0.5
 _SESSION_DESTROY_TIMEOUT_SECONDS = 3.0
 #: The report buckets that end the wait for the server's first state.
 _REPORTED_STATES = ("ready", "awaiting_auth", "failed")
+#: How long a server with saved tokens may report none of ``_REPORTED_STATES``
+#: before the sign-in starts anyway: a refresh the token endpoint never answers
+#: holds it connecting for minutes, past the row's wait for an approval link.
+_SAVED_SIGN_IN_SETTLE_SECONDS = 20.0
 #: ``kasChatSignIn`` on an MCP Servers row (:func:`kas_sign_in_routes`): a sign-in
 #: made from the row runs on kiro-cli, so a KAS chat signs in from the chat.
 KAS_CHAT_SIGN_IN_CHAT = "chat"
@@ -365,6 +374,24 @@ async def _first_server_state(process: _KasMintProcess, alias: str) -> str:
         await process.settle()
 
 
+async def _settled_state(process: _KasMintProcess, alias: str, grant_url: str) -> str:
+    """*alias*'s first state, or ``""`` when it has saved tokens and reports none in the bound.
+
+    Without saved tokens, a server that never settles raises at the mint's deadline.
+    """
+    deadline = _mint._MINT_READY_TIMEOUT_SECONDS
+    saved = await asyncio.to_thread(mcp_grant_kas.kas_grant_presence, grant_url) is True
+    try:
+        return await asyncio.wait_for(
+            _first_server_state(process, alias),
+            timeout=min(deadline, _SAVED_SIGN_IN_SETTLE_SECONDS) if saved else deadline,
+        )
+    except TimeoutError:
+        if not saved:
+            raise
+        return ""
+
+
 async def _consent_url(process: _KasMintProcess, alias: str) -> str:
     """Start the engine's sign-in for *alias* and return the consent URL it opens.
 
@@ -498,9 +525,31 @@ async def mint_on_kas(slug: str, mcp_url: str, token: str, entry: dict[str, Any]
         for attempt in range(_mint._MINT_URL_REJECTION_ATTEMPTS):
             oauth_url = ""
             process = await _start_process(slug, entry, holdings)
-            state = await asyncio.wait_for(
-                _first_server_state(process, alias), timeout=_mint._MINT_READY_TIMEOUT_SECONDS
-            )
+            state = await _settled_state(process, alias, grant_url)
+            if not state:
+                # The engine's sign-in would join the connect still waiting on the
+                # saved tokens' refresh, so they are dropped and a process that
+                # holds none signs in.
+                await _mint._dispose_mint(holdings)
+                holdings = {}
+                async with _mint._mints_lock:
+                    current = _mint._mints.get(slug, {}).get("token") == token
+                if not current:
+                    # Cancelled or replaced by a newer Connect: the saved sign-in is
+                    # every KAS chat's, and only the row's own flow may drop it.
+                    await asyncio.to_thread(
+                        _mint._log_mint_outcome, slug, "ok", "reason=superseded"
+                    )
+                    return
+                # False: nothing stored, as when an earlier flow, a Disconnect or the
+                # engine already removed the tokens.
+                if await asyncio.to_thread(forget_kas_sign_in, grant_url) is None:
+                    raise _KasMintFailed("mint_server_failed")
+                process = await _start_process(slug, entry, holdings)
+                state = await asyncio.wait_for(
+                    _first_server_state(process, alias),
+                    timeout=_mint._MINT_READY_TIMEOUT_SECONDS,
+                )
             if state == "ready":
                 break
             tokens_before = await asyncio.to_thread(mcp_grant_kas.kas_grant_presence, grant_url)

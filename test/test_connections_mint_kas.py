@@ -29,7 +29,7 @@ from dashboard_owner_helpers import as_owner
 from kiro_crew import mcp_grant, mcp_grant_kas, session
 from kiro_crew.acp import kas_secret_storage as kss
 from kiro_crew.config.paths import data_home
-from kiro_crew.connections import mint, status
+from kiro_crew.connections import mint, mint_kas, status
 from kiro_crew.connections.registry import get_provider
 from kiro_crew.dashboard.handlers import connections
 from kiro_crew.secrets import SecretVault
@@ -91,6 +91,8 @@ class _Engine:
     starts_connected = False
     #: The engine kept tokens a refresh could not use: the server reports failed.
     starts_failed = False
+    #: The engine's refresh of saved tokens is never answered: no state while any are saved.
+    starts_connecting = False
     #: The consent URL the engine opens as ``_kiro/openExternalUrl``.
     oauth_url = _AUTHORIZE
 
@@ -113,6 +115,8 @@ class _Engine:
         self.handle = _Handle(self)
         if _Engine.starts_failed:
             self.handle.place("failed")
+        elif _Engine.starts_connecting and _saved_tokens() is not None:
+            pass
         else:
             self.handle.place("ready" if _Engine.starts_connected else "awaiting_auth")
         return self.handle
@@ -220,6 +224,7 @@ def _kas_chats(_floor_monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     _Engine.instances.clear()
     _Engine.starts_connected = False
     _Engine.starts_failed = False
+    _Engine.starts_connecting = False
     _KiroCli.instances.clear()
     mp.setattr(session, "_load_bg_runtime_types", lambda: (_Engine, RuntimeError))
     mp.setattr(mint, "_acp_client_factory", lambda: _KiroCli)
@@ -491,6 +496,101 @@ async def test_connect_replaces_saved_tokens_the_engine_failed_to_refresh():
     granted = await _until_state("granted", "expired", "failed")
     assert granted["state"] == "granted"
     assert _saved_tokens() == _TOKENS
+
+
+def _no_wait_on_saved_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start the fresh sign-in as soon as a server with saved tokens reports no state."""
+    assert hasattr(mint_kas, "_SAVED_SIGN_IN_SETTLE_SECONDS")
+    monkeypatch.setattr(mint_kas, "_SAVED_SIGN_IN_SETTLE_SECONDS", 0)
+
+
+@pytest.mark.asyncio
+async def test_saved_tokens_that_connect_within_the_bound_are_kept(monkeypatch):
+    _Engine.starts_connected = True
+    await kss.McpGrantStore(data_home()).store(mcp_grant_kas.kas_tokens_entry_name(_URL), "{}")
+    forgotten: list[str] = []
+    monkeypatch.setattr(mint_kas, "forget_kas_sign_in", forgotten.append)
+
+    await _sign_in()
+    row = await _until_state("granted", "waiting", "failed")
+
+    assert row["state"] == "granted" and "oauth_url" not in row, row
+    assert forgotten == []
+    assert _saved_tokens() == "{}"
+    [engine] = _Engine.instances
+    assert engine.kills == 1 and not engine.signing_in
+
+
+@pytest.mark.asyncio
+async def test_connect_replaces_saved_tokens_whose_refresh_never_answers(monkeypatch):
+    # The server stays connecting on its saved tokens past the bound for them.
+    _no_wait_on_saved_tokens(monkeypatch)
+    _Engine.starts_connecting = True
+    await kss.McpGrantStore(data_home()).store(mcp_grant_kas.kas_tokens_entry_name(_URL), "{}")
+
+    await _sign_in()
+    row = await _until_state("waiting", "failed", "granted")
+
+    assert row["state"] == "waiting" and row["oauth_url"] == _AUTHORIZE, row
+    # The engine left waiting on the saved tokens was stopped; a second one signs in.
+    first, second = _Engine.instances
+    assert first.kills == 1 and not first.signing_in and second.signing_in
+    await _consent()
+    granted = await _until_state("granted", "expired", "failed")
+    assert granted["state"] == "granted"
+    assert _saved_tokens() == _TOKENS
+
+
+@pytest.mark.parametrize("withdrawn_by", ["cancel", "newer-connect"])
+@pytest.mark.asyncio
+async def test_a_withdrawn_connect_keeps_saved_tokens_whose_refresh_never_answers(
+    monkeypatch, withdrawn_by
+):
+    _no_wait_on_saved_tokens(monkeypatch)
+    _Engine.starts_connecting = True
+    await kss.McpGrantStore(data_home()).store(mcp_grant_kas.kas_tokens_entry_name(_URL), "{}")
+    newer: list[str] = []
+    create = _Engine.create_session
+
+    async def create_session(self: _Engine, **kwargs: Any) -> _Handle:
+        # The row is withdrawn while the server still connects on its saved tokens.
+        if not newer:
+            if withdrawn_by == "cancel":
+                assert await mint.cancel_mint(_SERVER)
+                newer.append("")
+            else:
+                newer.append((await mint.reserve_mint_row(_SERVER))[0])
+        return await create(self, **kwargs)
+
+    monkeypatch.setattr(_Engine, "create_session", create_session)
+    await _sign_in()
+
+    # The saved sign-in every KAS chat reads stays, and no second engine starts.
+    assert _saved_tokens() == "{}"
+    [engine] = _Engine.instances
+    assert engine.kills == 1 and not engine.signing_in
+    assert (_row() or {}).get("token", "") == newer[0]
+
+
+@pytest.mark.asyncio
+async def test_saved_tokens_already_gone_still_sign_in_afresh(monkeypatch):
+    _no_wait_on_saved_tokens(monkeypatch)
+    _Engine.starts_connecting = True
+    await kss.McpGrantStore(data_home()).store(mcp_grant_kas.kas_tokens_entry_name(_URL), "{}")
+    remove = mint_kas.forget_kas_sign_in
+
+    def forget(url: str) -> bool | None:
+        # Another flow removed them first, so this removal finds none stored.
+        assert remove(url) is True
+        return remove(url)
+
+    monkeypatch.setattr(mint_kas, "forget_kas_sign_in", forget)
+    await _sign_in()
+    row = await _until_state("waiting", "failed", "granted")
+
+    assert row["state"] == "waiting" and row["oauth_url"] == _AUTHORIZE, row
+    first, second = _Engine.instances
+    assert first.kills == 1 and second.signing_in
 
 
 @pytest.mark.asyncio

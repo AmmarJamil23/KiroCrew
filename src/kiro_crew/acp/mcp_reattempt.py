@@ -35,7 +35,19 @@ same turn-start re-attempt, from the same per-server budget.
 
 :func:`is_sse_fallback_failure` reads the one failure KAS reports for a remote OAuth
 server it holds no grant for, the error its legacy SSE fallback gets back; the
-KAS sign-in probe (``session_handle_mcp._probe_mcp_sign_in``) runs only on it.
+KAS sign-in probe (``session_handle_mcp._probe_mcp_sign_in``) runs on it. A remote
+server re-attempted for a start timeout or a credential failure is probed too, and,
+until it connects or is disabled (its answer is then spent and it is never probed
+again), again each time it fails after a status snapshot showed it ``connecting``,
+or after a re-attempt of it was sent; when that re-attempt dropped its probe, only
+once a snapshot then listed it in a state other than ``failed`` (an earlier
+``failed`` entry is the one that re-attempt replaces). A server a snapshot left out
+and a later one lists ``failed`` is probed as a first failure either way. Its
+answer counts only once a user message names that server after a re-attempt of it
+failed too: a saved sign-in whose refresh hangs fails as a start timeout on every
+re-attempt, and only signing in again replaces it. A turn start whose message names
+such a server while that probe runs holds its re-attempt for the answer, and an
+answer that does not take it for a sign-in sends it while that turn still reads.
 
 :func:`sandbox_refusal_hint` reads one failure no re-attempt can cure: the engine
 refusing, under an organization's sandbox rule, every server it would start

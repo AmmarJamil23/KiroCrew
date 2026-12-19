@@ -872,11 +872,26 @@ class AcpSessionHandle:
         # Waiting servers a call found disconnected, until their reset starts:
         # KAS still lists them ``connected``, which must not end the wait.
         self._mcp_reattempt_dropped: set[str] = set()
-        # Failed servers whose error is the SSE fallback's non-200 answer, each
-        # probed once for whether it wants a sign-in (``_probe_mcp_sign_in``), at most
-        # ``BUCKET_CAP`` names; those whose probe said so and that have not
-        # connected since; and those that connected or were disabled this session,
-        # whose probe answer is spent.
+        # Servers sent a re-attempt that dropped their probe and that no status
+        # entry has since listed in a state other than ``failed``: a ``failed``
+        # entry is then the one it replaces. A re-attempt that dropped no probe
+        # may follow a ``connecting`` entry, so it marks nothing.
+        self._mcp_reattempt_unacted: set[str] = set()
+        # Servers this turn's start held from a re-attempt for their probe's
+        # answer, dropped as that answer sends it; cleared at each turn start.
+        self._mcp_reattempt_held: set[str] = set()
+        # Failed servers whose error is the SSE fallback's non-200 answer, a start
+        # timeout or a credential failure, each probed for whether it wants a
+        # sign-in (``_probe_mcp_sign_in``), at most ``BUCKET_CAP`` names: once, or
+        # for the last two once per failure not listed before the host acted on
+        # a re-attempt that dropped their probe (re-listed after a snapshot left
+        # them out, probed as a first failure), their probe dropped once a
+        # re-attempt is sent or a snapshot shows them ``connecting``; those
+        # whose probe said so (for the
+        # last two, once a message named them after a re-attempt failed too) and
+        # that have not connected since; and those that connected or were
+        # disabled this session, whose probe answer is spent, at most
+        # ``BUCKET_CAP`` names.
         self._mcp_sign_in_probes: dict[str, asyncio.Task[bool]] = {}
         self._mcp_sign_in_probed: set[str] = set()
         self._mcp_sign_in_spent: set[str] = set()
