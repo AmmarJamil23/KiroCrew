@@ -112,9 +112,10 @@ def vault_holds_identity(*, warn: bool = True) -> bool:
 def api_key_sign_in_applies(environ: Mapping[str, str], *, warn: bool = True) -> bool:
     """True when a spawn of Crew's own engine bundle signs in with ``KIRO_API_KEY``.
 
-    All four must hold: the operator turned ``agent.kas_api_key_sign_in`` on, KAS
-    machine mode is off (``kas_machine.configured_machine_auth``; it wins, as the
-    spawn strips the key there), the vault holds no identity
+    All four must hold: ``agent.kas_api_key_sign_in`` is on as it applies
+    (:func:`api_key_sign_in_setting`: saved on, or unset on an install that used
+    Kiro CLI), KAS machine mode is off (``kas_machine.configured_machine_auth``; it
+    wins, as the spawn strips the key there), the vault holds no identity
     (:func:`vault_holds_identity`; a stored sign-in wins, as in
     :class:`KasAuthProvider`) or ``agent.kas_api_key_first`` puts the key ahead of
     it (never on a workload-identity host), and the key is set in *environ* or the
@@ -179,17 +180,53 @@ def _api_key_first() -> bool:
 
 
 def _api_key_sign_in_offered(environ: Mapping[str, str]) -> bool:
-    """The opt-in is on, KAS machine mode is off and the key is set: what
-    :func:`api_key_sign_in_applies` and :func:`api_key_waits_on_sign_out` share."""
+    """KAS machine mode is off, the key is set and :func:`api_key_sign_in_setting`
+    is on: what :func:`api_key_sign_in_applies` and :func:`api_key_waits_on_sign_out`
+    share. The setting is read last, so a host with no key never reads the install's
+    Kiro CLI history."""
     from kiro_crew.agent_sdk.kas_bundle import kiro_cli_api_key_set
     from kiro_crew.agent_sdk.kas_machine import configured_machine_auth
-    from kiro_crew.config.loader import KiroCrewConfig
 
     return (
-        bool(KiroCrewConfig.load().agent.kas_api_key_sign_in)
-        and configured_machine_auth() is None
+        configured_machine_auth() is None
         and kiro_cli_api_key_set(environ)
+        and api_key_sign_in_setting()
     )
+
+
+def api_key_sign_in_setting() -> bool:
+    """``agent.kas_api_key_sign_in`` as it applies: the saved value, else the install's history.
+
+    A value saved in ``config.json`` or the ``config.local.json`` overlay wins,
+    ``false`` included, which is what "Remove key" on Settings > Kiro account
+    writes. With none saved, an install that used Kiro CLI before the upgrade
+    (:func:`kiro_crew.kiro_cli_install.install_used_kiro_cli`) answers True and any
+    other install False
+    (the ``a-kiro-api-key-signs-in-an-install-that-used-kiro-cli`` entry in
+    ``docs/decisions/``).
+    A config that is unreadable or read degraded answers the loaded value: a
+    document that cannot be read may hold the owner's ``false``. Every reader of
+    the key sign-in goes through here. Blocking file IO; raises what the load raises.
+    """
+    from kiro_crew.config.loader import KiroCrewConfig
+    from kiro_crew.config.loader_document import merged_raw_agent_section
+    from kiro_crew.config.resolution import DEGRADED_WHOLE_CONFIG
+    from kiro_crew.kiro_cli_install import install_used_kiro_cli
+
+    config = KiroCrewConfig.load()
+    if config.agent.kas_api_key_sign_in:
+        return True
+    degraded = getattr(config, "degraded_sections", None) or ()
+    if (
+        getattr(config, "_base_unreadable", False)
+        or getattr(config, "_overlay_unreadable", False)
+        or "agent" in degraded
+        or DEGRADED_WHOLE_CONFIG in degraded
+    ):
+        return False
+    if "kas_api_key_sign_in" in merged_raw_agent_section():
+        return False
+    return install_used_kiro_cli(config)
 
 
 #: The stored-identity fields that name WHICH account the vault is signed in as.
