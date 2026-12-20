@@ -35,10 +35,11 @@ def _requeued_steer_row(
     superseded only when it still says exactly what this turn runs: the entry
     drains alone, the row is a steer row in the ``requeued`` state with the
     *role* the drain writes, and its text equals ``next_msg``. The drain passes
-    ``"user"`` for the person's or a peer's steer and ``"nudge"`` for an
-    automation steer, so the row drawn in the old row's place is the same kind
-    of row. Anything else returns None and both rows stay visible, which is how
-    every edited or merged send already renders.
+    ``"user"`` for the person's or a peer's steer, ``"nudge"`` for an
+    automation steer and ``"inject"`` for a steered resource wake, so the row
+    drawn in the old row's place is the same kind of row. Anything else returns
+    None and both rows stay visible, which is how every edited or merged send
+    already renders.
     """
     if len(consumed) != 1:
         return None

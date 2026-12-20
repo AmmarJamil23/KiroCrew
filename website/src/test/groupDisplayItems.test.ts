@@ -10,6 +10,7 @@ import { describe, it, expect } from 'vitest'
 import {
   applyRunningState,
   groupDisplayItems,
+  isHiddenSupersededSteer,
   supersededSuccessorIdx,
 } from '../pages/chat/groupDisplayItems'
 import type { ChatMessage } from '../types'
@@ -867,5 +868,33 @@ describe('superseded steer rows', () => {
 
     expect(supersededSuccessorIdx(rows, 0)).toBe(-1)
     expect(drawnContents(groupDisplayItems(rows).turns, 'nudge')).toEqual([WAKE, WAKE])
+  })
+
+  // A steered resource wake is an `inject` row, and its own queued turn writes
+  // an `inject` row too.
+  const RESOURCE_WAKE = '[webhook wake] resource crux://reviews/CR-11 changed'
+  const injectRow = (meta: Record<string, unknown>): ChatMessage =>
+    ({ role: 'inject', content: RESOURCE_WAKE, cls: 'msg msg-inject',
+       meta: { injectKind: 'resource', resourceServer: 'fake', resourceSubscription: 'rsub_1', ...meta } } as unknown as ChatMessage)
+
+  it('hides a superseded resource-wake steer once its own inject row has landed', () => {
+    const rows = [
+      injectRow({ steer: true, steerState: 'superseded', mid: 'm-1', supersededBy: 'm-2' }),
+      msg('stop_event', 'Stopped'),
+      injectRow({ mid: 'm-2' }),
+    ]
+
+    expect(supersededSuccessorIdx(rows, 0)).toBe(2)
+    expect(isHiddenSupersededSteer(rows, 0)).toBe(true)
+    expect(isHiddenSupersededSteer(rows, 2)).toBe(false)
+  })
+
+  it('keeps a superseded resource-wake steer when only a user row repeats its text', () => {
+    const rows = [
+      injectRow({ steer: true, steerState: 'superseded', mid: 'm-1', supersededBy: 'm-2' }),
+      ({ role: 'user', content: RESOURCE_WAKE, cls: '', meta: { mid: 'm-2' } } as unknown as ChatMessage),
+    ]
+
+    expect(supersededSuccessorIdx(rows, 0)).toBe(-1)
   })
 })

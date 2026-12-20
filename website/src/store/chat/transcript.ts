@@ -206,10 +206,11 @@ export function preserveSettledMcpOauth(existing: readonly ChatMessage[], merged
  *  list (`isHiddenSupersededSteer`), so a page that lacks it draws the old row. */
 export function pageRegressesSupersededSteer(existing: ChatMessage[], page: ChatMessage[]): boolean {
   // A `user` steer row is a person's or a peer's steer, a `nudge` one an
-  // automation steer; the role is part of the row identity.
+  // automation steer, an `inject` one a steered resource wake; the role is part
+  // of the row identity.
   const steerKey = (m: ChatMessage): string | undefined => {
     const meta = m.meta as { mid?: unknown; steer?: unknown } | undefined
-    if ((m.role !== 'user' && m.role !== 'nudge') || !meta?.steer || typeof meta.mid !== 'string' || !meta.mid) return undefined
+    if ((m.role !== 'user' && m.role !== 'nudge' && m.role !== 'inject') || !meta?.steer || typeof meta.mid !== 'string' || !meta.mid) return undefined
     return JSON.stringify([m.role, meta.mid, m.ts ?? null])
   }
   const superseded = new Set<string>()
@@ -245,7 +246,7 @@ export function queueAfterSupersededDrain<Q extends { content: string; queueId?:
   if (!queue?.length) return []
   const steerKey = (m: ChatMessage): string | undefined => {
     const meta = m.meta as { mid?: unknown; steer?: unknown } | undefined
-    if ((m.role !== 'user' && m.role !== 'nudge') || !meta?.steer || typeof meta.mid !== 'string' || !meta.mid) return undefined
+    if ((m.role !== 'user' && m.role !== 'nudge' && m.role !== 'inject') || !meta?.steer || typeof meta.mid !== 'string' || !meta.mid) return undefined
     return JSON.stringify([m.role, meta.mid, m.ts ?? null])
   }
   const unretired = new Set<string>()
@@ -381,7 +382,7 @@ export function preserveSettledUpsertRows(existing: readonly ChatMessage[], merg
     // with field content, and no string literal trips the zero-tolerance i18n
     // added-lines gate on this internal identity key.
     if (m.role === 'card') return JSON.stringify(['card', mid, m.ts ?? null])
-    if ((m.role === 'user' || m.role === 'nudge') && (m.meta as { steer?: unknown } | undefined)?.steer) return JSON.stringify(['steer', m.role, mid, m.ts ?? null])
+    if ((m.role === 'user' || m.role === 'nudge' || m.role === 'inject') && (m.meta as { steer?: unknown } | undefined)?.steer) return JSON.stringify(['steer', m.role, mid, m.ts ?? null])
     return undefined
   }
 

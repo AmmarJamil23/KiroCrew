@@ -1181,9 +1181,9 @@ async def _start_next_queued_turn(
     # because then the old row holds different text from what runs. And only when
     # this drain writes a row of the old row's own role: a `user` row for the
     # person's or a peer's steer, a `nudge` row for an automation steer (a
-    # work-ledger wake). Typed text that opens with a cron or sub-agent prefix
-    # drains as an event row, and hiding the old row would leave no copy drawn as
-    # the person's own words.
+    # work-ledger wake), an `inject` row for a steered resource wake. Typed text
+    # that opens with a cron or sub-agent prefix drains as an event row, and
+    # hiding the old row would leave no copy drawn as the person's own words.
     _drains_as_user = not (
         is_cron
         or is_subagent
@@ -1194,10 +1194,14 @@ async def _start_next_queued_turn(
         or is_automation_steer
         or is_gateway_prompt
     )
+    if is_automation_steer:
+        _steer_row_role = "nudge"
+    elif is_resource_wake:
+        _steer_row_role = "inject"
+    else:
+        _steer_row_role = "user" if _drains_as_user else ""
     superseded_steer_row = (
-        _requeued_steer_row(slot, consumed, next_msg, "nudge" if is_automation_steer else "user")
-        if _drains_as_user or is_automation_steer
-        else None
+        _requeued_steer_row(slot, consumed, next_msg, _steer_row_role) if _steer_row_role else None
     )
     if _drains_as_user:
         # A user message after the last completion takes over from the armed

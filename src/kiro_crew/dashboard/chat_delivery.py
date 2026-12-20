@@ -23,8 +23,12 @@ import weakref
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from kiro_crew.agent_sdk.steer_origin import STEER_ORIGIN_AUTOMATION
 from kiro_crew.config import live
+from kiro_crew.dashboard.chat_delivery_steer_marks import (
+    _log_stop_race,
+    _steer_target,
+    steer_origin_kwargs,
+)
 from kiro_crew.dashboard.chat_delivery_turn_probes import (
     _engine_has_no_prompt,
     _native_turn_running,
@@ -77,9 +81,13 @@ logger = logging.getLogger(__name__)
 # (it is in the slot's queue and will run). A hard stop clears both the queue and
 # the pending-steer list, so a discarded message has no outcome to report -- the
 # refusals that cover that case raise directly rather than returning a code.
+# The one exception is a resource wake (``resource_meta``): it is told
+# STEER_DISCARDED instead of STEER_UNAVAILABLE, because its caller would otherwise
+# queue again a wake the person's Force Stop or cancelled card just threw away.
 STEER_STEERED = "steered"
 STEER_REQUEUED = "requeued"
 STEER_UNAVAILABLE = "unavailable"
+STEER_DISCARDED = "discarded"
 
 # Lifecycle of a mid-turn steer as recorded on the persisted transcript row, in
 # `meta["steerState"]`. These are three DIFFERENT facts and the row must not
@@ -386,39 +394,6 @@ def find_written_steer_row(
     return matches[-1] if matches else None
 
 
-def _log_stop_race(slot: Any, stop_gen: int, *, preserved: bool) -> None:
-    """Record a steer that raced a stop, and which way it resolved."""
-    logger.info(
-        "steer for slot %s raced a stop (generation %d -> %d); message %s",
-        slot.key,
-        stop_gen,
-        int(getattr(slot, "_stop_generation", 0) or 0),
-        "preserved" if preserved else "discarded",
-    )
-
-
-def steer_origin_kwargs(slot: Any, message: str) -> dict[str, str]:
-    """The keywords that tell a client's ``steer`` who wrote *message*.
-
-    ``origin`` is automation while the slot holds *message* as an automation steer
-    (a work-ledger wake), so the agent is not told the user wrote it. A user's or a
-    peer's steer passes nothing, so its call is the one every client always took.
-    """
-    if message in getattr(slot, "_steer_automation", {}):
-        return {"origin": STEER_ORIGIN_AUTOMATION}
-    return {}
-
-
-def _steer_target(slot: Any) -> tuple[object, bool, int]:
-    """The turn a steer is aimed at: its task, whether it has finished, and the stop count."""
-    task = getattr(slot, "task", None)
-    return (
-        task,
-        bool(task is not None and task.done()),
-        int(getattr(slot, "_stop_generation", 0) or 0),
-    )
-
-
 async def steer_into_running_turn(
     state: "DashboardState",
     slot: "_ChatSlot",
@@ -444,6 +419,7 @@ async def steer_into_running_turn(
     held_key: str = "",
     held_entry: object = None,
     text_injected: bool = False,
+    resource_meta: dict | None = None,
 ) -> str:
     """Inject *message* into the slot's RUNNING turn; return a ``STEER_*`` outcome.
 
@@ -579,9 +555,15 @@ async def steer_into_running_turn(
     carry :data:`TEXT_INJECTED_META_KEY`, so the turn it may run as, and a
     regenerate, send it as injected context and a picture it names stays a path.
     Nor does such a steer reject the approval card open under it.
+
+    ``resource_meta`` is a resource wake's identity (the ``resourceServer`` and
+    ``resourceSubscription`` a queued wake's entry carries). As ``nudge_meta`` it
+    implies automation, and the row is the wake's ``inject`` row; a requeue gives
+    the entry the resource-wake kind back, and a discard answers STEER_DISCARDED.
     """
-    automation_origin = bool(automation_origin or nudge_meta is not None)
-    if nudge_meta is not None:
+    wake = nudge_meta is not None or resource_meta is not None
+    automation_origin = bool(automation_origin or wake)
+    if wake:
         user_origin = False
     # Only api_chat's owner/member gate grants this mode. Keep the wire prefix
     # out of pending identity, transcript rows, mirrors and send receipts.
@@ -809,6 +791,7 @@ async def steer_into_running_turn(
         or relay_meta
         or author
         or text_injected
+        or resource_meta
     ):
         # Retained for the REQUEUE with the attachment lists: a steer the turn
         # ended before consuming is drained as a queued row, and that row is
@@ -844,11 +827,14 @@ async def steer_into_running_turn(
             # on app_actor so a composer steer's requeue meta is unchanged.
             **({COMMANDS_OFF_META_KEY: True} if app_actor else {}),
             **({TEXT_INJECTED_META_KEY: True} if text_injected else {}),
+            # A resource wake's identity: the requeue reads it for the entry's kind.
+            **(dict(resource_meta) if resource_meta else {}),
         }
-    if automation_origin and nudge_meta is None:
+    if automation_origin and nudge_meta is None and resource_meta is None:
         # A peer's steer requeues with no actor for the drain to read, so the
         # server's mark rides the entry as the peer queue arm's does. A nudge's
-        # requeue already names its actor (``AUTOMATION_STEER_META``).
+        # requeue already names its actor (``AUTOMATION_STEER_META``), and a
+        # resource wake's its kind, which a queued wake's turn sounds by too.
         slot._steer_attachment_meta.setdefault(message, {})[SOUND_AUTOMATION_META_KEY] = True
     if user_origin and not channel_origin:
         # The composer's own human asked this to act now. Held for the requeue
@@ -1052,7 +1038,7 @@ async def steer_into_running_turn(
         # path ran it.
         if stopped:
             _log_stop_race(slot, stop_gen, preserved=False)
-        return STEER_UNAVAILABLE
+        return STEER_DISCARDED if resource_meta is not None else STEER_UNAVAILABLE
     if stopped:
         # Consumed, then stopped: the text is already delivered and its side
         # effects may be complete, so this must never tell the caller to resend.
@@ -1264,7 +1250,7 @@ async def steer_into_running_turn(
     # display redaction even though the provenance marks say a person typed it.
     _shown_as_typed = user_origin and not channel_origin
     _row_content = message if _shown_as_typed else sanitized
-    if nudge_meta is not None:
+    if wake:
         # Automation: the same `nudge` row the idle fire writes, so it draws as
         # the nudge chip. `meta.steer` stays, which keeps it a steer for every
         # reader that asks (it opens no turn). No `steer_push`: that frame is
@@ -1275,13 +1261,12 @@ async def steer_into_running_turn(
         # attached the append's own broadcast is suppressed, and the other tabs
         # would otherwise get the cut but never the row.
         # The role, cls and `meta.nudge` come from the wake's origin
-        # (`session_deliver.origin_row`), the mapping the idle fire's row uses.
-        from kiro_crew.dashboard.session_deliver import automation, origin_row
+        # (`session_deliver.origin_row`), the mapping the idle fire's row uses; a
+        # resource wake's is the `inject` row its queued twin drains as.
+        from kiro_crew.dashboard.session_deliver import steered_wake_row
         from kiro_crew.dashboard.state import append_and_surface
 
-        role, cls, origin_meta = origin_row(
-            automation(nudge_meta.get("cycle", 0), nudge_meta.get("loop_id", ""))
-        )
+        role, cls, origin_meta = steered_wake_row(nudge_meta, resource_meta)
         meta.update(origin_meta)
         state.broadcast_ws("chat_segment", {"slot": slot.key})
         append_and_surface(state, slot, role, _row_content, cls, meta=meta)

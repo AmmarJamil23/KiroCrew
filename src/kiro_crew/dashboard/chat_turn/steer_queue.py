@@ -460,7 +460,12 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
         _sid = getattr(slot, "_steer_send_ids", {}).pop(steer_msg, "")
         if _sid:
             _meta["sendId"] = _sid
-        _meta.update(getattr(slot, "_steer_attachment_meta", {}).pop(steer_msg, {}))
+        _held = getattr(slot, "_steer_attachment_meta", {}).pop(steer_msg, {})
+        _meta.update(_held)
+        # A steered resource wake held its identity here (``resource_meta``): the
+        # entry takes the resource-wake kind back, so it drains as the wake's own
+        # row and actor, never merges, and the stale-wake sweep still sees it.
+        _kind = RESOURCE_WAKE_KIND if "resourceSubscription" in _held else ""
         # The composer's human asked this to act now; the turn ended before taking
         # it. The mark lets the sub-agent hold release it rather than park it
         # behind a wave its sender chose not to wait for.
@@ -557,6 +562,7 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
         qid = slot.queue_insert(
             0,
             steer_msg,
+            kind=_kind,
             meta=_meta,
             directive_user_origin=_requeue_user_origin,
             directive_channel_origin=_channel,
@@ -625,6 +631,10 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
             # card (matched by `queue_id`) can tie its row to the steer row. A
             # card only: the entry and the row it drains into never carry it.
             _push_meta["requeuedSteer"] = True
+            if _kind:
+                # The structural kind, as `queue_entry_view` lists it, so a resource
+                # wake's card is drawn as the wake, never as an editable draft.
+                _push_meta["kind"] = _kind
             if _nudge is not None:
                 # Automation text: a crewmate chat must not draw its card as the
                 # person's own bubble (`queue_entry_view` tags a listed entry alike).

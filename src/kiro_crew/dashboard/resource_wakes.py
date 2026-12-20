@@ -503,7 +503,7 @@ class ResourceWakeDispatcher:
                 state,
                 slot,
                 text,
-                session_deliver.resource(server_label(server), meta.id),
+                session_deliver.resource(server_label(server), meta.id, steer=meta.steer),
                 admission=session_control.containment_meta(state, slot),
             )
         except asyncio.CancelledError:
@@ -522,6 +522,13 @@ class ResourceWakeDispatcher:
             else:
                 self._missed.discard(key)
             return
+        if outcome == session_deliver.DISCARDED:
+            # The person's Force Stop or cancelled card threw the steered wake
+            # away: it stays charged and is not retried, and the next wake says
+            # the resource may have changed.
+            if self._subscription_is_current(key, meta.id):
+                self._missed.add(key)
+            return
         if outcome == session_deliver.DELIVERED_QUEUED and not queued_wake(slot, meta.id):
             # The drain dropped the wake before it could become a turn.
             outcome = session_deliver.NOT_DELIVERED
@@ -532,10 +539,14 @@ class ResourceWakeDispatcher:
             else:
                 self._missed.discard(key)
             return
-        newer = self._pending.get(key)
-        if newer is not None and newer.task is None:
-            self._pending.pop(key, None)
-        self._missed.discard(key)
+        if self._subscription_is_current(key, meta.id):
+            # Updates folded in while this wake was delivered are covered by it. A
+            # resubscribe during the await made a new subscription: its own first
+            # wake stays owed, and the finally block arms it.
+            newer = self._pending.get(key)
+            if newer is not None and newer.task is None:
+                self._pending.pop(key, None)
+            self._missed.discard(key)
         try:
             state.push_slots_update()
         except Exception as exc:  # noqa: BLE001 - a stale sidebar is all this costs

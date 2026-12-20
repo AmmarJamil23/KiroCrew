@@ -104,12 +104,13 @@ export const opensRunTurn = (msg: ChatMessage): boolean =>
  * A steer the turn never took, whose own queued turn has since written a fresh
  * row with the same text (`steerState: 'superseded'`, see `chat_delivery.py`).
  * The row stays in the transcript for history; drawing it would show the
- * message twice. A `user` row is a person's or a peer's steer, and a `nudge`
- * row is an automation steer (a work-ledger wake).
+ * message twice. A `user` row is a person's or a peer's steer, a `nudge`
+ * row is an automation steer (a work-ledger wake), and an `inject` row is a
+ * steered resource wake.
  */
 export function isSupersededSteerRow(m: ChatMessage): boolean {
   const meta = m.meta as { steer?: unknown; steerState?: unknown } | undefined
-  return (m.role === 'user' || m.role === 'nudge') && meta?.steer === true && meta.steerState === 'superseded'
+  return (m.role === 'user' || m.role === 'nudge' || m.role === 'inject') && meta?.steer === true && meta.steerState === 'superseded'
 }
 
 /**
