@@ -958,6 +958,9 @@ async def _spawn_admitted(self: AcpRuntime) -> None:
         _point_private_state_at_scratch(env, plan.private_state_env, private_state_dir)
 
     step_t0 = time.monotonic()
+    # Read before the child exists, so no log it writes predates the cutoff
+    # its exited-log copy compares mtimes with.
+    spawn_wall = time.time()
     launched = await launch(
         self,
         LaunchRequest(
@@ -995,6 +998,7 @@ async def _spawn_admitted(self: AcpRuntime) -> None:
     _add_spawn_step(self, "launch", step_t0)
     self._process = launched.process
     self._pid = self._process.pid
+    self._spawn_wall = spawn_wall
     # The same token the child carries in its environment (minted above, so
     # it could be passed in); random, not pid-derived, so it cannot
     # false-match a later spawn that the OS handed a recycled pid.
@@ -1045,7 +1049,6 @@ async def _spawn_admitted(self: AcpRuntime) -> None:
             )
         )
         self._spawn_monotonic = time.monotonic()
-        self._spawn_wall = time.time()
         self._last_activity = time.monotonic()
         for owned in (self._scratch_dir, private_state_dir):
             if owned is None:

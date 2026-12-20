@@ -9,7 +9,7 @@ binds it by name, so it reads and writes the runtime's own state on the instance
 of the method on the class or on an instance reaches every caller.
 
 Instance fields written: ``_bound_workspace_fd``, ``_child_pids``, ``_descendant_rescan_task``,
-``_private_state_dir``, ``_process``, ``_process_instance``, ``_process_tree_confirmed_dead``,
+``_kill_log_owners``, ``_private_state_dir``, ``_process``, ``_process_instance``, ``_process_tree_confirmed_dead``,
 ``_scope_unit``, ``_start_tree_scans``, ``_spawn_work_dir``, ``_unreaped_pids``, ``_windows_cleanup_receipt``.
 
 Instance fields read: ``_KILL_TREE_WAIT_SECS``, ``_close_remote_workspace``, ``_descendant_scan_lock``,
@@ -701,15 +701,18 @@ async def kill(self: AcpRuntime, *, expected: bool = False, reason: str = "") ->
         # before it sends, not killed mid-turn. `_kill_inner`'s own call then returns.
         self._mark_dead(f"killed ({reason})" if reason else "killed", expected=expected)
         process = self._process
-        # Read before the kill clears the record: a descendant can be what names the log folder.
+        # A descendant can be what names the log folder. Read now and again by
+        # `_kill_inner` once the descendant passes settle, before it clears the record.
         log_owners = (
             {process.pid, *getattr(self, "_child_pids", {})} if process is not None else set()
         )
+        self._kill_log_owners = set()
         await kill_ending_session_leftovers(
             process.pid if process is not None and process.returncode is None else None,
             getattr(self, "_start_time", None),
             functools.partial(self._kill_inner, expected=expected, reason=reason),
         )
+        log_owners |= getattr(self, "_kill_log_owners", set())
         # The skill views the process ran on are its resources too: released
         # once it is gone, like the direct client's, so this home's unused
         # views are pruned now rather than at a next boot that a stopped and
@@ -833,6 +836,10 @@ async def _kill_inner(self: AcpRuntime, *, expected: bool = False, reason: str =
             await rescan_task
         except (asyncio.CancelledError, Exception):
             pass
+    # The record as the passes above left it, for `kill`'s copy of the exited
+    # runtime's log: the teardown below clears it.
+    if self._process is not None:
+        self._kill_log_owners = {self._process.pid, *self._child_pids}
 
     if self._process and platform_compat.IS_WINDOWS:
         # The Windows completion of the same teardown ``_signal_tree`` drives

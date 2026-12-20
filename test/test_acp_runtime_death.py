@@ -324,6 +324,35 @@ async def test_a_kill_keeps_the_mcp_log_of_a_recorded_descendant(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_a_kill_keeps_the_mcp_log_of_a_descendant_the_awaited_pass_records(
+    tmp_path, monkeypatch
+):
+    """The engine recorded only by the descendant pass the kill waits for is kept too."""
+    from kiro_crew.config.paths import config_dir
+    from kiro_crew.testing.ids import unallocatable_pids
+
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
+    rt, _, proc = _make_runtime()
+    _neuter_kill_side_effects(monkeypatch, proc)
+    (engine,) = unallocatable_pids(1)
+
+    async def _pass_settles(*_a, **_kw):
+        # The background pass finishes inside the kill's bounded wait.
+        rt._child_pids = {engine: ("start-id", "kiro-cli")}
+        return True
+
+    monkeypatch.setattr(rt, "wait_tree_recorded", _pass_settles)
+    log = tmp_path / "kiro-home" / "logs" / f"20261219T000000000-{engine}" / "mcp.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("marker W\n", encoding="utf-8")
+
+    await rt.kill(expected=True)
+
+    kept = config_dir() / "logs" / "exited-runtimes" / log.parent.name / "mcp.log"
+    assert kept.is_file() and kept.read_text(encoding="utf-8") == "marker W\n"
+
+
+@pytest.mark.asyncio
 async def test_a_failed_starts_teardown_keeps_the_mcp_log_of_its_escapees(tmp_path, monkeypatch):
     """A failed start hands its recorded tree to the escapee reap, not to the kill, so the
     engine below the sandbox launcher is kept from that record."""
