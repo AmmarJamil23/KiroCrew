@@ -63,6 +63,7 @@ from kiro_crew.messaging.approval import (
 from kiro_crew.messaging.display_safety import joins_to_a_credential
 from kiro_crew.messaging.markup import (
     INLINE_CODE_RE,
+    _is_separator,
     open_table_start,
     open_thinking_start,
     strip_thinking_tags,
@@ -172,16 +173,77 @@ def _open_construct_start(text: str) -> int:
     return min(starts)
 
 
-def _clean_cut(text: str, following: str, *, final: bool = False) -> int:
+def _kept_words(text: str) -> str:
+    """The words *text* keeps as the finished reply, apart from whitespace.
+
+    Complete local references cut, then screened (:func:`screened_text`) and
+    reasoning cut, read as ``to_whatsapp_text`` reads it (``strip_thinking_tags``
+    with ``hide_partial``), and no markup
+    converted: a marker, a link or a table cut at a seam changes how a line looks,
+    while these two decide which words show.
+    """
+    shown, _ = strip_thinking_tags(
+        screened_text(hide_complete_local_refs(text)), strip_whitespace=False, hide_partial=True
+    )
+    return "".join(shown.split())
+
+
+def _is_table_line(line: str) -> bool:
+    """Whether *line*, finished or still arriving, may be a row of a pipe table.
+
+    Looser than the reduction's own row test, which needs the closing pipe a row
+    still arriving lacks; :func:`_table_start_across` asks for the separator row
+    the reduction needs too, so prose that opens with a pipe is not a table.
+    """
+    return line.lstrip().startswith("|")
+
+
+def _table_start_across(head: str, tail: str) -> int | None:
+    """Where a pipe table with rows on both sides of the seam ``head|tail`` starts, else ``None``.
+
+    The table reduction (``flatten_pipe_tables``) reads a table whole, its header
+    labelling every row, so rows on each side of a seam convert apart: the header
+    or the rows so far above it, the rest as raw pipes below. A row still arriving
+    counts, since its closing pipe may be the next character. A run of pipe lines
+    is a table only when a separator row follows its first line, as the reduction
+    reads it.
+    """
+    start = head.rfind("\n") + 1
+    rest = tail.split("\n", 2)
+    if start < len(head):  # the seam is inside a line or at its end
+        run = [head[start:] + rest[0]]
+        if not _is_table_line(run[0]):
+            return None
+        if not rest[0] and (len(rest) < 2 or not _is_table_line(rest[1])):
+            return None  # the seam ends the last row: the table is above it whole
+        run += rest[1:2]  # a header cut by the seam: its separator is below it
+    elif start and _is_table_line(rest[0]):
+        run = [rest[0]]
+    else:
+        return None
+    while start:
+        above = head.rfind("\n", 0, start - 1) + 1
+        if not _is_table_line(head[above : start - 1]):
+            break
+        run.insert(0, head[above : start - 1])
+        start = above
+    return start if len(run) > 1 and _is_separator(run[1]) else None
+
+
+def _clean_cut(text: str, following: str, *, final: bool = False, tables: bool = True) -> int:
     """The latest offset in *text* where a fold may seal it without splitting anything.
 
     *following* is the text after it, "" when none follows; a word counts as
     finished only when whitespace follows it or nothing does. With *final* the
     turn is over, so the cut's line counts as known though no newline ends it.
+    Without *tables* a cut inside a pipe table stays at its row.
 
     Before any construct still open at the end (:func:`_open_construct_start`);
     then back past a word still arriving, so neither a half word nor half a key is
-    left in the sealed bubble; then to the start of the line when an inline code
+    left in the sealed bubble; then to the first line of a pipe table that has rows
+    on both sides of the cut (:func:`_table_start_across`), since its header labels
+    every row, when text that shows precedes it and that line start is clear
+    of every construct; or to the start of the line when an inline code
     span on it runs across the cut, or, while the line is still arriving, a
     backtick before the cut pairs with nothing yet, since a span cut in two reads
     as prose on both sides, a thinking tag in it included. Only to a line start
@@ -195,6 +257,16 @@ def _clean_cut(text: str, following: str, *, final: bool = False) -> int:
         # so a long base64 blob or URL before the cut would cost its square.
         while cut > 0 and not text[cut - 1].isspace():
             cut -= 1
+    table = _table_start_across(text[:cut], text[cut:] + following) if tables else None
+    if (
+        table is not None
+        and _kept_words(text[:table])
+        and _open_construct_start(text[:table]) == table
+    ):
+        # Not when only blank or hidden text precedes the table: nothing would be
+        # sealed, and the answer is better below the receipt with the table split
+        # than edited in above it.
+        return table
     line = text.rfind("\n", 0, cut) + 1
     rest = (text[cut:] + following).split("\n", 1)
     if final or len(rest) > 1 or not rest[0]:
@@ -436,9 +508,16 @@ class WhatsAppRenderer(Renderer):
         if fold == len(raw) and not final:
             return  # nothing follows the fold yet: a fast path of the blank-text wait
         # Off the loop: the construct reads scan the whole segment.
+        segment = raw[self._segment_start : fold]
         end = self._segment_start + await asyncio.to_thread(
-            _clean_cut, raw[self._segment_start : fold], raw[fold:], final=final
+            _clean_cut, segment, raw[fold:], final=final
         )
+        if len(await self._rendered_chunks(end=end)) <= self._sealed_count:
+            # A table that began in a message already sealed: moving the cut to
+            # its header leaves this bubble nothing to seal, so it stays at the row.
+            end = self._segment_start + await asyncio.to_thread(
+                _clean_cut, segment, raw[fold:], final=final, tables=False
+            )
         # Read as it will be shown: by a frame while the turn runs, so a control tag
         # still arriving is not text, and as the finished reply at the end.
         if final:
