@@ -97,6 +97,46 @@ async def _tick_update(svc: AutoNudgeService, loop_id: str, **changes: Any) -> N
         _ACTING_TIMER.reset(token)
 
 
+async def _stand_down_failed_cycles(svc: AutoNudgeService, loop: NudgeLoop) -> bool:
+    """Stop *loop* on its failed-cycle streak; whether the stop was applied.
+
+    ``_timer`` read the streak without the lock. The stop re-takes the threshold
+    on the live row under the lock ``update`` holds, the same lock
+    ``notify_cycle_failed`` writes its charge under, so only a charge the store
+    took can stop the loop. Answers ``False`` only when that recheck found the
+    streak below the threshold, so the tick goes on; any other answer of ``update``
+    (applied, the row gone, a maintenance hold) ends the tick with ``expired``, as
+    the other bounds do.
+    """
+    below = False
+
+    def _still_failing(live: NudgeLoop) -> bool:
+        nonlocal below
+        below = live.consecutive_failed_cycles < _CONSECUTIVE_FAILURE_STANDDOWN_AFTER
+        return not below
+
+    await _tick_update(
+        svc,
+        loop.id,
+        active=False,
+        stopped_reason=CONSECUTIVE_FAILURE_REASON,
+        precondition=_still_failing,
+    )
+    if below:
+        return False
+    logger.warning(
+        "AutoNudge: loop %s stood down — %d consecutive cycles failed with "
+        "nothing landing between them, so cycle %d would spend a turn to fail "
+        "the same way; it stays inspectable and can be resumed once the cause "
+        "clears",
+        loop.id,
+        loop.consecutive_failed_cycles,
+        loop.cycle_count + 1,
+    )
+    svc._emit("expired", loop)
+    return True
+
+
 async def _timer(self: AutoNudgeService, loop: NudgeLoop, delay: float | None = None) -> None:
     # A re-armed timer may inherit the detached transaction's owner context and
     # its submission token. This task starts a new callback lifetime, so it must
@@ -318,18 +358,10 @@ async def _run_timer_callback(self: AutoNudgeService, loop: NudgeLoop) -> None:
     # transient errors through. One landed turn clears the streak; stand-down
     # deactivates and emits ``expired`` like the other bounds.
     if loop.consecutive_failed_cycles >= _CONSECUTIVE_FAILURE_STANDDOWN_AFTER:
-        logger.warning(
-            "AutoNudge: loop %s stood down — %d consecutive cycles failed with "
-            "nothing landing between them, so cycle %d would spend a turn to fail "
-            "the same way; it stays inspectable and can be resumed once the cause "
-            "clears",
-            loop.id,
-            loop.consecutive_failed_cycles,
-            loop.cycle_count + 1,
-        )
-        await _tick_update(self, loop.id, active=False, stopped_reason=CONSECUTIVE_FAILURE_REASON)
-        self._emit("expired", loop)
-        return
+        if await _stand_down_failed_cycles(self, loop):
+            return
+        # The streak fell below the threshold under the lock (a turn landed since
+        # this read), so the cycle goes ahead as if the read had come later.
     # Fire. Update state only if the callback reports actual delivery —
     # otherwise skipped nudges (e.g. slot mid-turn) inflate cycle_count and
     # prematurely trip max_cycles. Missing callback → nothing to deliver.
