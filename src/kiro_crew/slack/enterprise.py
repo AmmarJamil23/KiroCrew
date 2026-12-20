@@ -767,6 +767,8 @@ def validated_workspace() -> str:
 
 #: Whether the gateway's own Slack connection is up, as its connect path last said.
 _workspace_connected = False
+#: Whether that connect path has run at all: the gateway runs its own Slack.
+_workspace_tried = False
 
 
 def note_workspace_connected(connected: bool) -> None:
@@ -779,8 +781,21 @@ def note_workspace_connected(connected: bool) -> None:
     shortcut: Slack through the relay door never says yes, so there it answers "";
     have the door say so once a caller needs the workspace in relay mode.
     """
-    global _workspace_connected
+    global _workspace_connected, _workspace_tried
     _workspace_connected = connected is True
+    _workspace_tried = True
+
+
+def runs_own_slack() -> bool:
+    """Whether this gateway runs its own Slack, connected now or not.
+
+    True once its connect path has said anything (:func:`note_workspace_connected`),
+    so a reconnect, when :func:`validated_workspace` answers "", is still told apart
+    from a gateway with no Slack of its own.
+    shortcut: stays True after the built-in Slack is turned off until the gateway
+    restarts, which only refuses more; clear it on that stop if a caller needs it.
+    """
+    return _workspace_tried
 
 
 def validated_self_bot_id() -> str:
