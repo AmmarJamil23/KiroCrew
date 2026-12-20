@@ -25,6 +25,7 @@ from typing import Any
 
 from aiohttp import web
 
+from kiro_crew.dashboard.handlers import mcp as _mcp
 from kiro_crew.dashboard.handlers._shared import read_bounded_json
 
 logger = logging.getLogger(__name__)
@@ -54,14 +55,36 @@ def _label(name: str) -> str:
     return repr(name[:80])
 
 
-def _target(name: str) -> tuple[str, str, str] | None:
-    """``(url, client_id, issuer)`` of the configured remote server *name*, or ``None``.
-    Blocking."""
-    from kiro_crew.mcp_discovery import list_servers  # circular import
+def _target(name: str) -> tuple[str, str, str] | str | None:
+    """``(url, client_id, issuer)`` of the configured remote server *name*, why naming
+    it is refused, or ``None``.
 
-    for server in list_servers():
-        if server.name == name and isinstance(server.url, str) and server.url and server.client_id:
-            return server.url, server.client_id, getattr(server, "oauth_issuer", "") or ""
+    *name* is the row's name or, as ``POST /api/mcp/probe/{name}`` takes it, a raw
+    key some scope file holds (``team/remote`` for the row ``team-remote``). A raw key
+    is refused when its row folds several keys, or when its own entry names another
+    OAuth client than its row: the agent config may hold a server of its own under the
+    alias. Blocking."""
+    from kiro_crew.mcp_discovery import (  # circular import
+        _load_mcp_json,
+        _server_from_spec,
+        list_servers,
+    )
+
+    servers = list_servers()
+    exact = [s for s in servers if s.name == name]
+    try:
+        matches = exact or _mcp._rows_for_config_key(servers, name)
+    except _mcp.AmbiguousServerKey as exc:
+        return str(exc)
+    for server in matches:
+        if isinstance(server.url, str) and server.url and server.client_id:
+            target = server.url, server.client_id, getattr(server, "oauth_issuer", "") or ""
+            if not exact:
+                spec = _load_mcp_json().get(name)
+                own = _server_from_spec(name, spec, "mcp.json") if isinstance(spec, dict) else None
+                if own is None or (own.url, own.client_id, own.oauth_issuer) != target:
+                    return f"server {name!r} is listed as {server.name!r}, another OAuth client"
+            return target
     return None
 
 
@@ -82,6 +105,8 @@ async def _request(
     if not isinstance(name, str) or not name.strip():
         return web.json_response({"error": "name is required", "code": "name_required"}, status=400)
     target = await asyncio.to_thread(_target, name)
+    if isinstance(target, str):
+        return web.json_response({"error": target, "code": "mcp_server_name_ambiguous"}, status=409)
     if target is None:
         return web.json_response(
             {
