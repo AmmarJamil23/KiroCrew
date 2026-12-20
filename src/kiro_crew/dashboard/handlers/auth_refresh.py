@@ -463,7 +463,9 @@ async def api_auth_refresh(request: web.Request) -> web.Response:
 
     Implements the rotation-on-use semantics: each call consumes the
     presented refresh ``jti`` and issues a NEW one with the same ``chain_id``.
-    Reuse outside the multi-tab grace window auto-revokes the chain.
+    Reuse outside the multi-tab grace window auto-revokes the chain; for a chain
+    bound to one tailnet node, a replay of the chain head by that verified node
+    is re-served for ``REFRESH_PEER_GRACE_SECS`` instead.
 
     A chain opened by a daemon-verified tailnet peer may only be rotated FOR
     THAT PEER. The binding is read from two independent
@@ -532,7 +534,10 @@ async def api_auth_refresh(request: web.Request) -> web.Response:
     # unverified caller destroy a legitimate 30-day session by replaying one
     # consumed token — a sign-out handed to anyone who can reach the port. An
     # unverified caller gets 401 either way, so refusing first loses no theft
-    # signal: a thief who CAN verify still trips reuse detection normally.
+    # signal: a thief who CAN verify still trips reuse detection normally. The
+    # one exception is the verified-device window below: a replay of the chain
+    # head by the very node a node-bound chain is pinned to is re-served rather
+    # than revoked, because that caller is the device the session belongs to.
     #
     # A refusal does NOT revoke. Identity resolution fails transiently (daemon
     # restart, a stripped header), and burning a 30-day credential over a blip
@@ -622,6 +627,20 @@ async def api_auth_refresh(request: web.Request) -> web.Response:
                     },
                     status=503,
                 )
+        # Verified-device replay. A chain bound to one tailnet node is only reached
+        # here once the caller was verified as that node (the peer check above), so a
+        # replay of the chain head past the 60-second window is that device coming
+        # back with a rotation response it never stored -- an iOS home-screen app
+        # suspended between the server's rotation and its ``Set-Cookie``. Re-serve the
+        # same head pair rather than revoke a session nobody stole. The store decides
+        # the window: only the head, the same address and a node-scoped key that
+        # equals this caller's qualify, so an older jti still revokes below.
+        peer_grace = False
+        if not cached and require_peer:
+            cached = state.grace_replacement(
+                chain_id, jti, client_ip, now=now, verified_peer_key=verified_peer_key
+            )
+            peer_grace = bool(cached)
         if cached:
             # Multi-tab race: re-serve the same replacement pair.
             try:
@@ -640,7 +659,12 @@ async def api_auth_refresh(request: web.Request) -> web.Response:
                     resp, request, payload["_refresh_token"], payload["refresh_exp"]
                 )
                 _expire_foreign_port_cookies(resp, request)
-                _audit(user_id, "refresh_token_use", "grace_replay")
+                if peer_grace:
+                    # Its own outcome, with the chain, so a replay this window
+                    # absorbed stays visible in the security log.
+                    _audit(user_id, "refresh_token_use", "peer_grace_replay", chain_id)
+                else:
+                    _audit(user_id, "refresh_token_use", "grace_replay")
                 return resp
         # Genuine reuse → revoke the chain.
         # We use the now+MAX_REFRESH_TTL_SECS as the eviction floor so the
