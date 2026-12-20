@@ -366,6 +366,7 @@ export function useSidebarDragHandlers({ releaseHoverPin, setDragFrozen, hideFol
       key?: string
       folderId?: string | null
       container?: string
+      reorders?: boolean
     } | undefined
     // Outside Custom the folder rows' droppable side is off, so a sibling
     // reorder drag resolves to NO target (or, on a scripted path, to a sortable
@@ -412,7 +413,9 @@ export function useSidebarDragHandlers({ releaseHoverPin, setDragFrozen, hideFol
       if (!searchRanked && o?.type === 'pinned-session' && o.key
         && a.pinned === true && a.container === o.container
         && pinned.has(a.key) && pinned.has(o.key)) {
-        reorderPinned(a.key, o.key)
+        // Only under Manual, which the collision layer already enforces; a
+        // stray drop in another sort saves nothing the sort would then undo.
+        if (o.reorders !== false) reorderPinned(a.key, o.key)
         return
       }
       // An unpinned session dropped on a pinned row of its own list joins the

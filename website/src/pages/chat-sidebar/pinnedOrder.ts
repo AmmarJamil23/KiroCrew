@@ -162,18 +162,27 @@ export function usePinnedSessionOrder({ localSlots, sortKey }: {
   }, [pinnedOrder, commitPinnedOrder])
   // Drag to pin: paint *key* in its new place at once, send the pin, then the
   // order once the pin is answered. The gateway seats a new pin last, so the
-  // order write is what puts it beside *overKey*.
+  // order write is what puts it beside *overKey*. Only under Manual: every
+  // other sort orders the pinned rows itself, so there the drop just pins,
+  // and the stored order gains the new pin at its end as any pin does.
   const pinAtDrop = useCallback((
     key: string,
     overKey: string,
     place: 'before' | 'after',
     pin: (key: string) => Promise<unknown>,
   ) => {
+    if (sortKey !== 'manual') {
+      if (!pinned.has(overKey) || pinned.has(key)) return
+      setPinnedOrderError('')
+      haptic('light')
+      pin(key).catch((err: unknown) => setPinnedOrderError(pinnedMoveFailureText(err)))
+      return
+    }
     const next = insertPinnedSession(pinnedOrder, key, overKey, place)
     if (next.length === pinnedOrder.length) return
     haptic('light')
     commitPinnedOrder(next, pin(key))
-  }, [pinnedOrder, commitPinnedOrder])
+  }, [sortKey, pinned, pinnedOrder, commitPinnedOrder, setPinnedOrderError])
   return {
     pinned, pinnedOrder, pinnedRank, reorderPinned, pinAtDrop, pinnedOrderError, setPinnedOrderError,
     orderState: { storedPinnedOrder, naturalPinnedOrder, savePinnedOrder, applyAnswer, setPinnedOrderError },

@@ -531,10 +531,11 @@ export const SessionRow = memo(function SessionRow({ view, actions }: SessionRow
     const manualOff = !isPinned && manualReorderOff === true
     // Shown on the rows a drag can place in the manual order.
     const manualHandle = manualSort && !isPinned && dndRow && pinnedReorderEnabled && !manualOff
-    // Alt+ArrowUp/Down moves a pinned row in every sort, and an unpinned row
-    // only under Manual: in another sort the chord stays the page's (the
-    // transcript's turn step), and a keystroke never switches the sort.
-    const keyboardMovable = dndRow && pinnedReorderEnabled && (isPinned || manualSort) && !manualOff
+    // Alt+ArrowUp/Down moves a row only under Manual, pinned or not: every
+    // other sort orders the pinned rows too, so a move there would be undone
+    // at once. In another sort the chord stays the page's (the transcript's
+    // turn step), and a keystroke never switches the sort.
+    const keyboardMovable = dndRow && pinnedReorderEnabled && manualSort && !manualOff
     const agentName = s.agent || defaultAgent || ''
     // What the row SHOWS, kept separate from `agentName` on purpose. That value
     // is a resolution KEY — it feeds the source tint lookup, the divergence
@@ -1305,7 +1306,7 @@ export const SessionRow = memo(function SessionRow({ view, actions }: SessionRow
       // sort). The collision layer keeps each to its own container.
       <DndDroppable
         id={`${isPinned ? 'pinned-session' : 'manual-session'}:${scope}:${rowIdentity}`}
-        data={{ type: isPinned ? 'pinned-session' : 'manual-session', key: s.key, container: reorderContainer }}
+        data={{ type: isPinned ? 'pinned-session' : 'manual-session', key: s.key, container: reorderContainer, reorders: !isPinned || manualSort }}
         disabled={!dndRow || !pinnedReorderEnabled || isRenaming || manualOff}
       >
         {({ setNodeRef: setPinnedDropRef, isOver: isPinnedDropOver }) => (
@@ -1507,7 +1508,9 @@ export const SessionRow = memo(function SessionRow({ view, actions }: SessionRow
           {/* The root of the Crew Mode worker in the pane: said for readers too,
               not by the tint alone. */}
           {isCrewParent && <span className="sr-only" data-testid="crew-parent-hint">{i18nT('components.crewMode.parent_row_hint')}</span>}
-          {isPinnedDropOver && activeDraggedKey !== null && activeDraggedKey !== s.key && (
+          {/* A pinned row takes a place only under Manual: every other sort orders
+              the pinned rows itself, so no line promises one there. */}
+          {isPinnedDropOver && activeDraggedKey !== null && activeDraggedKey !== s.key && (!isPinned || manualSort) && (
             <RowInsertionLine pinned={isPinned} joining={isPinned && activeDraggedPinnedIndex < 0}
               below={isPinned ? activeDraggedPinnedIndex < pinnedOrderIndex : activeDraggedDrawnIndex < drawnOrderIndex} />
           )}

@@ -560,7 +560,7 @@ function makeLaneOrder(
     const aPinned = isPinned(a)
     const bPinned = isPinned(b)
     if (aPinned !== bPinned) return aPinned ? -1 : 1
-    if (aPinned && bPinned) return comparePinnedThenSort(a, b, sortKey, pinned, pinnedRank)
+    if (aPinned && bPinned) return comparePinnedThenSort(a, b, sortKey, pinned, pinnedRank, isLifted)
     if (sortKey === 'manual') {
       // Manual places are LOCAL, so a peer row, which no drag can place, sits
       // after the local rows instead of floating above them as unplaced.

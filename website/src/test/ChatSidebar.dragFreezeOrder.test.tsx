@@ -274,8 +274,8 @@ describe('ChatSidebar – sidebar row order is held during a dnd-kit drag', () =
     expect(order(SLOTS_REORDERED)).toEqual(['chat-c', 'chat-a', 'chat-b'])
   })
 
-  it('reorders only pinned rows and keeps that order under Created: newest', async () => {
-    mocks.config = { dashboard: { session_sort: 'created-desc' } }
+  it('reorders only pinned rows and keeps that order under Manual', async () => {
+    mocks.config = { dashboard: { session_sort: 'manual' } }
     const pinnedSlots = [
       slot('chat-a', TITLE_A, '2026-03-01T00:00:00Z', true),
       slot('chat-b', TITLE_B, '2026-02-01T00:00:00Z', true),
@@ -304,7 +304,33 @@ describe('ChatSidebar – sidebar row order is held during a dnd-kit drag', () =
     expect(screen.getAllByTestId('pinned-session-divider')).toHaveLength(1)
   })
 
-  it('shows the insertion line while a pinned row is over another pinned row', () => {
+  it('saves no pinned reorder under Created: newest, where the sort orders the pins', async () => {
+    mocks.config = { dashboard: { session_sort: 'created-desc' } }
+    const pinnedSlots = [
+      slot('chat-a', TITLE_A, '2026-03-01T00:00:00Z', true),
+      slot('chat-b', TITLE_B, '2026-02-01T00:00:00Z', true),
+      slot('chat-c', TITLE_C, '2026-04-01T00:00:00Z'),
+    ]
+    renderSidebar(pinnedSlots)
+    const writesBefore = vi.mocked(api.setPinnedOrder).mock.calls.filter(([, onlyIfUnset]) => !onlyIfUnset).length
+    act(() => {
+      dnd.active = { id: 'session:chat-a' }
+      dnd.handlers.onDragStart!({
+        active: { id: 'session:chat-a', data: { current: { type: 'session', key: 'chat-a', pinned: true, container: 'root' } } },
+      })
+      dnd.active = null
+      dnd.handlers.onDragEnd!({
+        active: { id: 'session:chat-a', data: { current: { type: 'session', key: 'chat-a', pinned: true, container: 'root' } } },
+        over: { id: 'pinned-session:list:chat-b', data: { current: { type: 'pinned-session', key: 'chat-b', container: 'root', reorders: false } } },
+      })
+    })
+    await act(async () => {})
+    expect(vi.mocked(api.setPinnedOrder).mock.calls.filter(([, onlyIfUnset]) => !onlyIfUnset)).toHaveLength(writesBefore)
+    expect(renderedOrder()).toEqual([TITLE_A, TITLE_B, TITLE_C])
+  })
+
+  it('shows the insertion line while a pinned row is over another pinned row under Manual', () => {
+    mocks.config = { dashboard: { session_sort: 'manual' } }
     renderSidebar([
       slot('chat-a', TITLE_A, '2026-03-01T00:00:00Z', true),
       slot('chat-b', TITLE_B, '2026-02-01T00:00:00Z', true),
@@ -320,7 +346,8 @@ describe('ChatSidebar – sidebar row order is held during a dnd-kit drag', () =
     expect(screen.getByTestId('pinned-session-insertion')).toBeTruthy()
   })
 
-  it('moves a focused pinned row with Alt+ArrowUp and leaves unpinned rows automatic', async () => {
+  it('moves a focused pinned row with Alt+ArrowUp under Manual', async () => {
+    mocks.config = { dashboard: { session_sort: 'manual' } }
     const { rerenderFromStore } = renderSidebar([
       slot('chat-a', TITLE_A, '2026-03-01T00:00:00Z', true),
       slot('chat-b', TITLE_B, '2026-02-01T00:00:00Z', true),
