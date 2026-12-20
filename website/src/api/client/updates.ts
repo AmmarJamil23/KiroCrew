@@ -5,6 +5,7 @@
  */
 
 import type { UpdateCheckResult } from '../../types'
+import { ApiError } from '../apiError'
 import { askAppConfirm } from '../../lib/appConfirm'
 import { clearGatewayRestart, noteGatewayRestart } from '../../lib/gatewayRestart'
 import { i18nT } from '../../i18n/t'
@@ -30,14 +31,54 @@ export function createUpdatesEndpoints({ get, post, del, j, jfetch: fetch }: Cli
   }
 
   /**
+   * The desktop app's own restart, where the app runs the gateway this page
+   * shows: `available` answers true only in the app's main window, on a gateway
+   * the app spawned and still runs. Null in a browser tab, in a window on a
+   * remote crew, on a gateway the app only adopted, and when the bridge does not
+   * answer.
+   */
+  const desktopRestart = async (): Promise<NonNullable<Window['gatewayRestartAPI']> | null> => {
+    const bridge = typeof window === 'undefined' ? undefined : window.gatewayRestartAPI
+    if (typeof bridge?.available !== 'function' || typeof bridge.restart !== 'function') return null
+    try {
+      return (await bridge.available()) === true ? bridge : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Restart through the desktop app, as Settings → About's row does: the app
+   * stops the gateway it runs, starts a new process and reconnects this window.
+   * The work question is the same one the POST asks. An app that cannot restart
+   * now answers as a refused POST does, with an `ApiError`: no restart is coming.
+   */
+  const restartThroughDesktopApp = async (bridge: NonNullable<Window['gatewayRestartAPI']>) => {
+    await confirmRestartIfWorkRunning()
+    const answer = await bridge.restart().catch(() => 'unavailable')
+    if (answer === 'restarting') return { ok: true, status: 'restarting' }
+    const error = i18nT('pages.settings.aboutPanel.desktop_restart_unavailable')
+    throw new ApiError(409, error, JSON.stringify({ ok: false, error, code: 'desktop_restart_unavailable' }))
+  }
+
+  /**
    * Restart the gateway without updating. Asked with `force: false` first: while
    * work is running the gateway answers 409 `work_in_flight` and restarts nothing.
    * The connection drops as the process image is replaced, so callers must treat
    * a network failure after a 200 as the expected path rather than an error.
    * `keepTab`: the caller waits through the restart in this tab, so its
    * `restarting` step arms no reload latch (a changed bundle still reloads).
+   *
+   * In the desktop app, on a gateway the app runs, the app restarts it instead
+   * (`restartThroughDesktopApp`): a new process, so a new pid and none of the old
+   * process's memory or threads. `POST /api/restart` replaces the process image
+   * in place with `execv`, which keeps the pid and its start time, and the app's
+   * supervisor cannot follow it (`DesktopGatewayRestartRow`). A `keepTab` caller
+   * keeps the in-place restart: the app's restart replaces this page.
    */
   const restartGateway = async ({ keepTab = false }: { keepTab?: boolean } = {}) => {
+    const desktop = keepTab ? null : await desktopRestart()
+    if (desktop) return restartThroughDesktopApp(desktop)
     // Noted before asking: the socket can drop before this call answers.
     noteGatewayRestart(Date.now(), { keepTab })
     try {
