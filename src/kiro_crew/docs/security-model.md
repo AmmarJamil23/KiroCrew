@@ -347,15 +347,13 @@ Two further properties:
   its environment scrubbed first). Every other subprocess — including **KAS,
   the default chat harness**, and MCP servers, hooks and script cron jobs —
   runs **unconfined** under the Windows default, because an undeclared
-  `agent.sandbox_allow_unsandboxed_exec` resolves to allow there. Picking the
-  **Kiro CLI** harness does not avoid this once your kiro-cli offers its v3
-  engine: that choice then runs on the KAS path, whose KAS process kiro-cli
-  does not confine on Windows. Those processes can read your home directory,
-  `.aws` and `.ssh` included; only the environment scrub and the audit record
-  still apply. They take the refusal above only once you declare
-  `agent.sandbox_allow_unsandboxed_exec=false`, which refuses a KAS chat
-  (including a Kiro CLI choice running on KAS) rather than confining it, and
-  `agent.sandbox="strict"` changes nothing on Windows. The
+  `agent.sandbox_allow_unsandboxed_exec` resolves to allow there. A saved Kiro
+  CLI choice runs on KAS and is unconfined the same way. Those processes can
+  read your home directory, `.aws` and `.ssh` included; only the environment
+  scrub and the audit record still apply. They take the refusal above only once
+  you declare `agent.sandbox_allow_unsandboxed_exec=false`, which refuses a KAS
+  chat rather than confining it, and `agent.sandbox="strict"` changes nothing
+  on Windows. The
   [Windows install guide](https://github.com/kirodotdev/KiroCrew/blob/main/docs/guides/windows-install.md#kiro-sandbox-delegation-and-the-unsandboxed-exec-opt-in)
   covers this posture in full. On macOS, a
   spawn is delegated the same way when kiro-cli's internal sandbox is enabled,
@@ -471,9 +469,8 @@ that should drive the host-versus-container decision at the end.
 - **On Windows, the default chat harness runs with no OS confinement.** Under
   the Windows default, KAS and every subprocess that is not a Kiro CLI spawn —
   MCP servers, hooks, script cron jobs — run unconfined and can read
-  `%USERPROFILE%\.aws` and `.ssh` from a shell. A Kiro CLI harness choice
-  delegates to kiro-cli's sandbox only while it stays on the v2 engine; once
-  kiro-cli offers v3 it runs on KAS and is unconfined too. `strict` adds
+  `%USERPROFILE%\.aws` and `.ssh` from a shell. A saved Kiro CLI choice runs
+  on KAS and is unconfined too. `strict` adds
   nothing there. Declaring
   `agent.sandbox_allow_unsandboxed_exec=false` refuses the unconfined spawns
   instead.
@@ -539,8 +536,7 @@ Putting the layers and their limits together:
   `agent.sandbox="strict"` so a shell cannot read the credential directories
   (on macOS a spawn delegated to kiro-cli's own sandbox is confined by that
   sandbox instead).
-  On Windows, `strict` does nothing, and picking the Kiro CLI harness no longer
-  confines chat once kiro-cli offers its v3 engine; your options there are
+  On Windows, `strict` does nothing; your options there are
   declaring `agent.sandbox_allow_unsandboxed_exec=false` so unconfined spawns,
   KAS chat included, are refused, or running Kiro Crew in a VM (see the
   [Windows install guide](https://github.com/kirodotdev/KiroCrew/blob/main/docs/guides/windows-install.md#kiro-sandbox-delegation-and-the-unsandboxed-exec-opt-in)).
