@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 import time
 from collections.abc import Collection
 from pathlib import Path
@@ -49,6 +50,11 @@ KEEP_LOG_BYTES = 1024 * 1024
 #: FAT stores an mtime to 2 s and HFS+ to 1 s, so a log written just after the
 #: spawn can read as written before it.
 MTIME_SLACK_SECS = 2.0
+
+#: Serializes :func:`keep_exited` across the exit workers of this process.
+_KEEP_LOCK = threading.Lock()
+#: How ``diagnostics._read_log_tail``'s truncation marker starts.
+_TRUNCATED_PREFIX = b"...[truncated:"
 
 
 def _root() -> Path:
@@ -120,6 +126,13 @@ def keep_exited(pids: Collection[int], since: float) -> None:
     :data:`KEEP_SECS`, then oldest first once the newer ones hold :data:`KEEP_MAX_BYTES`.
     Blocking file work: callers on the event loop use :func:`keep_exited_off_loop`.
     """
+    # One exit at a time: a sweep ranks the copies once, so a copy another exit
+    # refreshed after that ranking must not be the one it deletes.
+    with _KEEP_LOCK:
+        _keep_exited_locked(pids, since)
+
+
+def _keep_exited_locked(pids: Collection[int], since: float) -> None:
     from kiro_crew.atomic_write import atomic_write
     from kiro_crew.diagnostics import _read_log_tail, _usable_dir
 
@@ -131,7 +144,7 @@ def keep_exited(pids: Collection[int], since: float) -> None:
         dest = kept_root / name
         made = False
         try:
-            text = _read_log_tail(log, KEEP_LOG_BYTES)
+            text = _within_bytes(_read_log_tail(log, KEEP_LOG_BYTES), KEEP_LOG_BYTES)
             if text:
                 # Checked before anything is made: a linked root is never followed or written into.
                 if platform_compat.is_link_or_junction(kept_root):
@@ -157,6 +170,26 @@ def keep_exited(pids: Collection[int], since: float) -> None:
             if now - mtime > KEEP_SECS or total > KEEP_MAX_BYTES:
                 kept.unlink()
                 kept.parent.rmdir()
+
+
+def _within_bytes(text: str | None, limit: int) -> str | None:
+    """*text* cut to at most *limit* UTF-8 bytes on a line boundary, keeping its marker.
+
+    The tail reader's truncation marker is added on top of the bytes it read, so the
+    text it returns can be a few bytes over the cap it was given.
+    """
+    if text is None:
+        return None
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    head, body = b"", data
+    if data.startswith(_TRUNCATED_PREFIX):
+        line, _, body = data.partition(b"\n")
+        head = line + b"\n"
+    room = limit - len(head)
+    cut = body.find(b"\n", len(body) - room) if room > 0 else -1
+    return (head + (body[cut + 1 :] if cut != -1 else b"")).decode("utf-8")
 
 
 async def keep_exited_off_loop(pids: Collection[int], spawned_at: float | None) -> None:

@@ -341,6 +341,26 @@ async def test_kept_copies_are_swept_by_age_then_by_size(tmp_path, monkeypatch):
     assert sorted(p.name for p in kept.iterdir()) == ["f-3", f"f-{root}"]
 
 
+@pytest.mark.asyncio
+async def test_a_kept_copy_holds_at_most_the_per_log_cap_with_its_marker(tmp_path, monkeypatch):
+    """The tail reader's marker comes on top of the bytes it read; the copy still fits."""
+    _windows_env(monkeypatch, tmp_path / "temp")
+    monkeypatch.setattr(diagnostics_kiro_home_logs, "KEEP_LOG_BYTES", 100, raising=False)
+    (root,) = unallocatable_pids(1)
+    # Ten 10-byte lines after a long one: the tail keeps nine, and the marker
+    # added on top of them would pass the cap.
+    body = "a" * 200 + "\n" + "x" * 9 + "\n" + "y" * 9 + "\n" * 1 + ("z" * 9 + "\n") * 8
+    _home_log(f"f-{root}", "mcp.log", body, int(time.time()))
+
+    await _exit_observed(monkeypatch, tmp_path, root)
+
+    copy = config_dir() / "logs" / "exited-runtimes" / f"f-{root}" / "mcp.log"
+    data = copy.read_bytes()
+    assert len(data) <= 100
+    assert data.startswith(b"...[truncated:") and data.endswith(b"z" * 9 + b"\n")
+    assert b"a" * 10 not in data
+
+
 def test_an_expired_copy_is_not_read_before_the_next_sweep(tmp_path, monkeypatch):
     """The sweep runs only at a runtime exit, so a copy past a day stays on disk until one;
     neither reader returns it meanwhile."""
