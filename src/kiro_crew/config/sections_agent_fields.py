@@ -270,12 +270,18 @@ def normalize_agent_model(model: object) -> str:
 # the owner's pin says what that kind runs on, so a spawn cannot reach a model or
 # effort the owner never set.
 TASK_KINDS: tuple[str, ...] = ("coding", "research", "writing", "review")
+#: The model a conductor or Bot chat's routine patrol turn runs on
+#: (``conductor_patrol_model``). Model-only: the turn runs at the Bot's turn-kind
+#: effort (``bot_background``), so the role has no effort of its own. Unset, every
+#: turn keeps the chat's own model.
+PATROL_ROLE = "patrol"
 ROLE_MODEL_KEYS: tuple[str, ...] = (
     "background",
     "subagent",
     "subagent_light",
     *(f"subagent_{_kind}" for _kind in TASK_KINDS),
     "optimizer",
+    PATROL_ROLE,
 )
 
 
@@ -331,7 +337,7 @@ def coerce_role_efforts(raw: object) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {}
     out: dict[str, str] = {}
-    for role in (*ROLE_MODEL_KEYS, BOT_BACKGROUND_ROLE):
+    for role in (*(r for r in ROLE_MODEL_KEYS if r != PATROL_ROLE), BOT_BACKGROUND_ROLE):
         val = raw.get(role)
         if isinstance(val, str) and val.strip() and is_valid_effort(val.strip()):
             out[role] = val.strip()

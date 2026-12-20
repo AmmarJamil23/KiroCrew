@@ -189,6 +189,7 @@ from kiro_crew.config.sections_agent_fields import (  # noqa: F401
     MODEL_CONTEXT_TOKENS_MIN,
     OPTIMIZER_INSTRUCTIONS_HELP,
     OPTIMIZER_INSTRUCTIONS_MAX_CHARS,
+    PATROL_ROLE,
     PROVIDER_LIST_META,
     ROLE_MODEL_KEYS,
     TASK_KINDS,
