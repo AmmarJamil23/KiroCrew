@@ -371,12 +371,6 @@ class TestResolveClaudeAcpBin:
 class TestSelfServedCommand:
     """``self_served_command`` maps only an npm ``.cmd`` shim on Windows."""
 
-    @pytest.fixture(autouse=True)
-    def _empty_cwd(self, tmp_path_factory, monkeypatch):
-        # On Windows ``shutil.which`` also searches the working directory, so a
-        # ``node.exe`` where pytest started must not answer for the fixtures.
-        monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
-
     @staticmethod
     def _shim(tmp_path, entry: str) -> tuple[Path, Path]:
         target = tmp_path / "node_modules" / entry
@@ -393,6 +387,14 @@ class TestSelfServedCommand:
 
         joined = os.pathsep.join(str(folder) for folder in folders)
         monkeypatch.setattr(env_mod, "augmented_path", lambda *_a, **_kw: joined)
+
+    @staticmethod
+    def _empty_cwd(monkeypatch, tmp_path) -> None:
+        """On Windows ``shutil.which`` also searches the working directory, so run
+        from an empty one: a ``node.exe`` where pytest started must not answer."""
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
 
     @staticmethod
     def _file(path: Path) -> Path:
@@ -413,6 +415,7 @@ class TestSelfServedCommand:
 
         shim, target = self._shim(tmp_path, "opencode-ai/bin/opencode")
         node = self._file(tmp_path / "nodejs" / "node.exe")
+        self._empty_cwd(monkeypatch, tmp_path)
         self._search(monkeypatch, tmp_path / "empty", node.parent)
         monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
         assert launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim)) == [
@@ -439,6 +442,7 @@ class TestSelfServedCommand:
         from kiro_crew.acp import launch as launch_mod
 
         shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        self._empty_cwd(monkeypatch, tmp_path)
         self._search(monkeypatch, tmp_path / "empty")
         monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
         with pytest.raises(
@@ -457,6 +461,7 @@ class TestSelfServedCommand:
 
         shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
         node_cmd = self._file(tmp_path / "nodejs" / "node.cmd")
+        self._empty_cwd(monkeypatch, tmp_path)
         self._search(monkeypatch, node_cmd.parent)
         monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
         with pytest.raises(AcpError, match=r"no node\.exe was found"):
