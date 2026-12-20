@@ -852,6 +852,8 @@ class TestEnsureReady:
         empty.mkdir()
         # Crew's own PATH lookup answers an empty folder, so no real Node here counts.
         monkeypatch.setattr(env_mod, "augmented_path", lambda *_a, **_kw: str(empty))
+        # On Windows ``shutil.which`` also searches the working directory.
+        monkeypatch.chdir(empty)
         monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
 
         client = _client(tmp_path, acp_backend=ACP_BACKEND_OPENCODE)

@@ -371,6 +371,12 @@ class TestResolveClaudeAcpBin:
 class TestSelfServedCommand:
     """``self_served_command`` maps only an npm ``.cmd`` shim on Windows."""
 
+    @pytest.fixture(autouse=True)
+    def _empty_cwd(self, tmp_path_factory, monkeypatch):
+        # On Windows ``shutil.which`` also searches the working directory, so a
+        # ``node.exe`` where pytest started must not answer for the fixtures.
+        monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
     @staticmethod
     def _shim(tmp_path, entry: str) -> tuple[Path, Path]:
         target = tmp_path / "node_modules" / entry
